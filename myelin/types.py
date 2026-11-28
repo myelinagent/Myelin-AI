@@ -6,9 +6,10 @@ boundary so callers never see vendored cortex internals.
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, overload
 
 __all__ = [
     "ApoptosisReport",
@@ -384,7 +385,7 @@ class NeighborsResult:
     def ambiguous(self) -> bool:
         return self.entity is None and len(self.matches) > 1
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[tuple[int, Edge]]:
         return iter(self.hops)
 
     def __len__(self) -> int:
@@ -393,7 +394,15 @@ class NeighborsResult:
     def __bool__(self) -> bool:
         return bool(self.hops)
 
-    def __getitem__(self, index: int) -> tuple[int, Edge]:
+    @overload
+    def __getitem__(self, index: int) -> tuple[int, Edge]: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[tuple[int, Edge], ...]: ...
+
+    def __getitem__(
+        self, index: int | slice
+    ) -> tuple[int, Edge] | tuple[tuple[int, Edge], ...]:
         return self.hops[index]
 
 

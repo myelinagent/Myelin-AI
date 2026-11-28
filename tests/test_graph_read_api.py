@@ -262,13 +262,44 @@ def test_neighbors_depth_direction_as_of_cycles_diamonds_and_isolation():
             client.neighbors("Jane Doe", depth=3)
         with pytest.raises(ValueError, match="depth"):
             client.neighbors("Jane Doe", depth=True)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="depth"):
+            client.neighbors("Jane Doe", depth=1.0)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="direction"):
             client.neighbors("Jane Doe", direction="sideways")
+        with pytest.raises(ValueError, match="limit"):
+            client.neighbors("Jane Doe", limit=-1)
+        with pytest.raises(ValueError, match="limit"):
+            client.neighbors("Jane Doe", limit=True)  # type: ignore[arg-type]
+
+        # Full UTC timestamps, non-UTC offsets, datetime objects, and invalid as_of
+        assert client.entity("person/jane-doe", as_of="2026-05-15T12:00:00Z") is not None
+        assert client.entity("person/jane-doe", as_of="2026-05-15T07:00:00-05:00") is not None
+        assert client.entity("person/jane-doe", as_of=_dt(2026, 5, 15, 12)) is not None
+        with pytest.raises(ValueError):
+            client.entity("person/jane-doe", as_of="   ")
+        with pytest.raises(ValueError):
+            client.entity("person/jane-doe", as_of="not-a-date")
+
+        # Exact-name beats alias collision
+        backend = client._backend
+        assert isinstance(backend, SqliteBackend)
+        backend.upsert_entity(
+            Entity(
+                id="person/jane-exact",
+                user_id="u1",
+                type="person",
+                name="Jane",
+                t_valid=_dt(2026, 1, 1),
+            )
+        )
+        resolved = client.entity("Jane")
+        assert resolved is not None and not resolved.ambiguous
+        assert resolved.entity is not None and resolved.entity.id == "person/jane-exact"
 
         # Graph stats
         stats = client.graph_stats()
         assert isinstance(stats, GraphStats)
-        assert stats.entities == 5
+        assert stats.entities == 6
         assert stats.edges == 5  # excludes closed e_jane_old_mgr
         assert stats.open_flags == 0
         assert client.graph_stats(user_id="u2") == GraphStats()

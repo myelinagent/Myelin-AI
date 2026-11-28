@@ -1728,7 +1728,7 @@ class MemoryClient:
         matches = graph_backend.find_entities(raw, user_id=user_id, as_of=as_of)
         if len(matches) > 1:
             exact_name = [m for m in matches if m.name.strip().lower() == raw.lower()]
-            if len(exact_name) == 1:
+            if exact_name:
                 return exact_name
         return matches
 
@@ -1798,7 +1798,7 @@ class MemoryClient:
             raise ValueError(
                 f"invalid direction {direction!r}; expected one of ['both', 'in', 'out']"
             )
-        if isinstance(depth, bool) or depth not in (1, 2):
+        if isinstance(depth, bool) or not isinstance(depth, int) or depth not in (1, 2):
             raise ValueError(f"invalid depth {depth!r}; expected 1 or 2")
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
             raise ValueError(f"invalid limit {limit!r}; expected non-negative integer")

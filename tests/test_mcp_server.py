@@ -309,14 +309,48 @@ def test_graph_read_tools_entity_neighbors_isolation_and_stats():
             "No entity matching 'person/jane-doe'.", False
         )
 
-        # Bad arguments return isError=True
+        # Bad arguments return isError=True (including bad as_of, float depth, limit bounds)
         assert _call(ana, "entity", name="  ")[1] is True
+        assert _call(ana, "entity", name="person/jane-doe", as_of="not-a-date")[1] is True
         assert _call(ana, "neighbors", entity="person/jane-doe", depth=3)[1] is True
+        assert _call(ana, "neighbors", entity="person/jane-doe", depth=1.9)[1] is True
+        assert _call(ana, "neighbors", entity="person/jane-doe", limit=0)[1] is True
+        assert _call(ana, "neighbors", entity="person/jane-doe", limit=501)[1] is True
+
+        # Explicit JSON null for optional fields uses defaults cleanly
+        null_nb, null_err = _call(
+            ana, "neighbors", entity="person/jane-doe", depth=None, limit=None, predicate=None
+        )
+        assert not null_err and "person/john-roe" in null_nb
+
+        # Found entity with zero links reports cleanly
+        no_links, no_links_err = _call(ana, "neighbors", entity="person/jane-roe")
+        assert not no_links_err and "No links found for Jane Roe (person/jane-roe)." == no_links
+
+        # Depth 2 formats hop tags
+        backend.upsert_entity(
+            Entity(id="org/eng", user_id="ana", type="organization", name="Eng", t_valid=t0)
+        )
+        backend.upsert_edge(
+            Edge(
+                id="e2",
+                user_id="ana",
+                src_id="person/john-roe",
+                predicate="member_of",
+                dst_id="org/eng",
+                origin="stated",
+                t_valid=t0,
+                recorded_at=t0,
+            )
+        )
+        nb2, nb2_err = _call(ana, "neighbors", entity="person/jane-doe", direction="out", depth=2)
+        assert not nb2_err
+        assert "hop 1" in nb2 and "hop 2" in nb2 and "org/eng" in nb2
 
         # memory_stats reports entity, edge, and open-flag counts scoped per user
         ana_stats, err = _call(ana, "memory_stats")
         assert not err
-        assert "Graph: 3 entities, 1 edges, 1 open flags." in ana_stats
+        assert "Graph: 4 entities, 2 edges, 1 open flags." in ana_stats
         ben_stats, err = _call(ben, "memory_stats")
         assert not err
         assert "Graph: 0 entities, 0 edges, 0 open flags." in ben_stats

@@ -319,7 +319,10 @@ class MemoryServer:
             raise ToolError("name is empty")
         raw_as_of = args.get("as_of")
         as_of = str(raw_as_of).strip() if raw_as_of is not None and str(raw_as_of).strip() else None
-        result = self.client.entity(name, user_id=self.user_id, as_of=as_of)
+        try:
+            result = self.client.entity(name, user_id=self.user_id, as_of=as_of)
+        except NotImplementedError as exc:
+            raise ToolError(str(exc)) from exc
         if result is None:
             return f"No entity matching {name!r}."
         if result.ambiguous:
@@ -350,28 +353,37 @@ class MemoryServer:
         raw_pred = args.get("predicate")
         predicate = str(raw_pred).strip() if raw_pred is not None and str(raw_pred).strip() else None
         direction = str(args.get("direction") or "both").strip()
-        depth_raw = args.get("depth", 1)
-        if isinstance(depth_raw, bool):
-            raise ToolError("depth must be 1 or 2")
-        depth = int(depth_raw)
-        limit_raw = args.get("limit", 100)
-        if isinstance(limit_raw, bool):
-            raise ToolError("limit must be an integer >= 1")
-        limit = int(limit_raw)
-        if limit < 1:
-            raise ToolError("limit must be >= 1")
+        depth_raw = args.get("depth")
+        if depth_raw is None:
+            depth = 1
+        elif isinstance(depth_raw, bool) or not isinstance(depth_raw, int):
+            raise ToolError("depth must be an integer (1 or 2)")
+        else:
+            depth = depth_raw
+        limit_raw = args.get("limit")
+        if limit_raw is None:
+            limit = 100
+        elif isinstance(limit_raw, bool) or not isinstance(limit_raw, int):
+            raise ToolError("limit must be an integer between 1 and 500")
+        else:
+            limit = limit_raw
+        if not 1 <= limit <= 500:
+            raise ToolError("limit must be between 1 and 500")
         raw_as_of = args.get("as_of")
         as_of = str(raw_as_of).strip() if raw_as_of is not None and str(raw_as_of).strip() else None
 
-        result = self.client.neighbors(
-            entity_query,
-            predicate=predicate,
-            direction=direction,
-            depth=depth,
-            as_of=as_of,
-            limit=limit,
-            user_id=self.user_id,
-        )
+        try:
+            result = self.client.neighbors(
+                entity_query,
+                predicate=predicate,
+                direction=direction,
+                depth=depth,
+                as_of=as_of,
+                limit=limit,
+                user_id=self.user_id,
+            )
+        except NotImplementedError as exc:
+            raise ToolError(str(exc)) from exc
         if result.ambiguous:
             return _format_disambiguation(entity_query, result.matches)
         if not result.found:
