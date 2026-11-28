@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from myelin import MemoryClient, __version__, format_context
-from myelin.types import SearchResult
+from myelin.types import Edge, Entity, SearchResult
 
 DEFAULT_DB_PATH = "~/.myelin/memory.db"
 DEFAULT_USER_ID = "default"
@@ -48,6 +48,8 @@ INSTRUCTIONS = (
     "Long-term memory that persists between sessions. "
     "Call `recall` at the start of a task, and whenever earlier context, "
     "preferences or decisions might matter. "
+    "Call `entity` and `neighbors` to inspect known people, projects, "
+    "organizations, and their relationships over time. "
     "Call `remember` when the user states a lasting preference, fact or "
     "decision, or when you learn something a future session would need; "
     "store one self-contained statement per call. "
@@ -121,8 +123,73 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "memory_stats",
-        "description": "How many memories are stored, where, and how search works.",
+        "description": "How many memories, graph entities, edges, and open flags are stored, where, and how search works.",
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "entity",
+        "description": (
+            "Look up a knowledge-graph entity by id, name, or alias. Returns "
+            "its type, summary, page path, links grouped by predicate, and "
+            "how many live memories mention it."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Entity id, name, or alias.",
+                },
+                "as_of": {
+                    "type": "string",
+                    "description": "Optional ISO-8601 date (YYYY-MM-DD) or UTC timestamp for historical lookup.",
+                },
+            },
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "neighbors",
+        "description": (
+            "Traverse 1- or 2-hop graph relationships around an entity. "
+            "Returns one line per link with source, predicate, target, since, "
+            "and evidencing episode id."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "entity": {
+                    "type": "string",
+                    "description": "Entity id, name, or alias.",
+                },
+                "predicate": {
+                    "type": "string",
+                    "description": "Optional predicate filter (e.g. reports_to, owns).",
+                },
+                "direction": {
+                    "type": "string",
+                    "enum": ["out", "in", "both"],
+                    "description": "Edge direction relative to entity; default 'both'.",
+                },
+                "depth": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2,
+                    "description": "Hop depth (1 or 2); default 1.",
+                },
+                "as_of": {
+                    "type": "string",
+                    "description": "Optional ISO-8601 date (YYYY-MM-DD) or UTC timestamp.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 500,
+                    "description": "Maximum links to return; default 100.",
+                },
+            },
+            "required": ["entity"],
+        },
     },
 ]
 
@@ -235,7 +302,88 @@ class MemoryServer:
         total = self.client.count(user_id=self.user_id)
         search = "hybrid (words and meaning)" if self.client.hybrid_search else "lexical (words)"
         where = f" in {self.db_path}" if self.db_path else ""
-        return f"{total} memories{where}. Search: {search}."
+        try:
+            gstats = self.client.graph_stats(user_id=self.user_id)
+        except NotImplementedError:
+            return f"{total} memories{where}. Search: {search}."
+        return (
+            f"{total} memories{where}. "
+            f"Graph: {gstats.entities} entities, {gstats.edges} edges, "
+            f"{gstats.open_flags} open flags. "
+            f"Search: {search}."
+        )
+
+    def entity(self, args: dict[str, Any]) -> str:
+        name = str(args.get("name") or "").strip()
+        if not name:
+            raise ToolError("name is empty")
+        raw_as_of = args.get("as_of")
+        as_of = str(raw_as_of).strip() if raw_as_of is not None and str(raw_as_of).strip() else None
+        result = self.client.entity(name, user_id=self.user_id, as_of=as_of)
+        if result is None:
+            return f"No entity matching {name!r}."
+        if result.ambiguous:
+            return _format_disambiguation(name, result.matches)
+        assert result.entity is not None
+        ent = result.entity
+        lines = [f"[{ent.type}] {ent.name} ({ent.id})"]
+        if ent.summary:
+            lines.append(f"Summary: {ent.summary}")
+        if ent.page_path:
+            lines.append(f"Page: {ent.page_path}")
+        if result.links:
+            lines.append("Links:")
+            for pred, edges in result.links.items():
+                lines.append(f"  {pred}:")
+                for edge in edges:
+                    lines.append(f"    - {_format_edge_line(edge)}")
+        else:
+            lines.append("Links: none")
+        noun = "memory" if result.mention_count == 1 else "memories"
+        lines.append(f"Mentions: {result.mention_count} live {noun}")
+        return "\n".join(lines)
+
+    def neighbors(self, args: dict[str, Any]) -> str:
+        entity_query = str(args.get("entity") or "").strip()
+        if not entity_query:
+            raise ToolError("entity is empty")
+        raw_pred = args.get("predicate")
+        predicate = str(raw_pred).strip() if raw_pred is not None and str(raw_pred).strip() else None
+        direction = str(args.get("direction") or "both").strip()
+        depth_raw = args.get("depth", 1)
+        if isinstance(depth_raw, bool):
+            raise ToolError("depth must be 1 or 2")
+        depth = int(depth_raw)
+        limit_raw = args.get("limit", 100)
+        if isinstance(limit_raw, bool):
+            raise ToolError("limit must be an integer >= 1")
+        limit = int(limit_raw)
+        if limit < 1:
+            raise ToolError("limit must be >= 1")
+        raw_as_of = args.get("as_of")
+        as_of = str(raw_as_of).strip() if raw_as_of is not None and str(raw_as_of).strip() else None
+
+        result = self.client.neighbors(
+            entity_query,
+            predicate=predicate,
+            direction=direction,
+            depth=depth,
+            as_of=as_of,
+            limit=limit,
+            user_id=self.user_id,
+        )
+        if result.ambiguous:
+            return _format_disambiguation(entity_query, result.matches)
+        if not result.found:
+            return f"No entity matching {entity_query!r}."
+        assert result.entity is not None
+        if not result.hops:
+            return f"No links found for {result.entity.name} ({result.entity.id})."
+        lines = [
+            _format_edge_line(edge, hop=hop if depth > 1 else None)
+            for hop, edge in result.hops
+        ]
+        return "\n".join(lines)
 
     # ---- protocol --------------------------------------------------------
 
@@ -281,6 +429,30 @@ class MemoryServer:
             return _text(str(exc), error=True)
         except (TypeError, ValueError) as exc:
             return _text(f"bad arguments: {exc}", error=True)
+
+
+def _format_disambiguation(query: str, matches: tuple[Entity, ...]) -> str:
+    lines = [f"Multiple entities match {query!r}. Choose one by id:"]
+    for ent in matches:
+        lines.append(f"- {ent.id} ({ent.type}): {ent.name}")
+    return "\n".join(lines)
+
+
+def _format_date(dt: Any) -> str:
+    if dt.hour == 0 and dt.minute == 0 and dt.second == 0 and dt.microsecond == 0:
+        return dt.date().isoformat()
+    return dt.isoformat()
+
+
+def _format_edge_line(edge: Edge, *, hop: int | None = None) -> str:
+    details = [f"since {_format_date(edge.t_valid)}"]
+    if edge.t_invalid is not None:
+        details.append(f"until {_format_date(edge.t_invalid)}")
+    if edge.event_id:
+        details.append(f"evidence {edge.event_id}")
+    if hop is not None:
+        details.append(f"hop {hop}")
+    return f"{edge.src_id} -[{edge.predicate}]-> {edge.dst_id} ({', '.join(details)})"
 
 
 def _text(text: str, *, error: bool = False) -> dict[str, Any]:

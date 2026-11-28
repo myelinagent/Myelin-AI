@@ -47,7 +47,7 @@ READ = "memory:read"
 WRITE = "memory:write"
 ALL_SCOPES = (READ, WRITE)
 # What each tool needs. A tool not listed here needs WRITE.
-READ_TOOLS = frozenset({"recall", "memory_stats"})
+READ_TOOLS = frozenset({"recall", "memory_stats", "entity", "neighbors"})
 
 TOKEN_PATH = "/oauth/token"
 AUTHORIZE_PATH = "/oauth/authorize"  # published, but always refuses: see below

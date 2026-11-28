@@ -31,8 +31,8 @@ def _recall_id(text):
     return text.split("recall_id: ")[1].split(".")[0]
 
 
-def _call(server, name, **arguments):
-    reply = _request(server, "tools/call", {"name": name, "arguments": arguments})
+def _call(server, tool_name, /, **arguments):
+    reply = _request(server, "tools/call", {"name": tool_name, "arguments": arguments})
     result = reply["result"]
     return result["content"][0]["text"], result["isError"]
 
@@ -52,6 +52,7 @@ def test_tools_are_listed_with_schemas(server):
     tools = _request(server, "tools/list")["result"]["tools"]
     assert [t["name"] for t in tools] == [
         "remember", "recall", "mark_used", "forget", "memory_stats",
+        "entity", "neighbors",
     ]
     for tool in tools:
         assert tool["description"]
@@ -113,7 +114,7 @@ def test_stats_count_and_search_mode(server):
     _call(server, "remember", content="One thing.")
     text, error = _call(server, "memory_stats")
     assert not error
-    assert text == "1 memories. Search: lexical (words)."
+    assert text == "1 memories. Graph: 0 entities, 0 edges, 0 open flags. Search: lexical (words)."
 
 
 def test_only_recent_recalls_are_kept(server):
@@ -207,3 +208,117 @@ def test_the_embedder_flag_picks_the_embedder_without_loading_it():
 
     assert isinstance(_embedder(), StaticEmbedder)
     assert isinstance(_embedder("neural"), NeuralEmbedder)
+
+
+def test_graph_read_tools_entity_neighbors_isolation_and_stats():
+    from datetime import UTC, datetime
+    from myelin import Edge, Entity, Mention
+    from myelin.backends.sqlite import SqliteBackend
+
+    client = MemoryClient(user_id="shared", cite_learning=True)
+    try:
+        backend = client._backend
+        assert isinstance(backend, SqliteBackend)
+        t0 = datetime(2026, 7, 1, tzinfo=UTC)
+        backend.upsert_entity(
+            Entity(
+                id="person/jane-doe",
+                user_id="ana",
+                type="person",
+                name="Jane Doe",
+                summary="Platform lead.",
+                page_path="person/jane-doe.md",
+                t_valid=t0,
+                aliases=("Jane", "J. Doe"),
+            )
+        )
+        backend.upsert_entity(
+            Entity(
+                id="person/jane-roe",
+                user_id="ana",
+                type="person",
+                name="Jane Roe",
+                summary="Design lead.",
+                page_path="person/jane-roe.md",
+                t_valid=t0,
+                aliases=("Jane",),
+            )
+        )
+        backend.upsert_entity(
+            Entity(
+                id="person/john-roe",
+                user_id="ana",
+                type="person",
+                name="John Roe",
+                summary="Engineering VP.",
+                page_path="person/john-roe.md",
+                t_valid=t0,
+            )
+        )
+        backend.upsert_edge(
+            Edge(
+                id="e1",
+                user_id="ana",
+                src_id="person/jane-doe",
+                predicate="reports_to",
+                dst_id="person/john-roe",
+                origin="stated",
+                event_id="ev_3f9a",
+                t_valid=t0,
+                recorded_at=t0,
+            )
+        )
+        mem = client.add("Jane Doe shipped v2.", user_id="ana")
+        backend.add_mentions(
+            [Mention(memory_id=mem.id, entity_id="person/jane-doe", user_id="ana", method="alias")]
+        )
+        backend.add_flag(user_id="ana", target_kind="entity", target_id="person/jane-doe", note="Check title")
+
+        ana = mcp.MemoryServer(client, user_id="ana")
+        ben = mcp.MemoryServer(client, user_id="ben")
+
+        # entity lookup by alias returns metadata, grouped links, live mention count
+        text, error = _call(ana, "entity", name="J. Doe")
+        assert not error
+        assert "[person] Jane Doe (person/jane-doe)" in text
+        assert "Summary: Platform lead." in text
+        assert "Page: person/jane-doe.md" in text
+        assert "reports_to" in text and "person/john-roe" in text and "ev_3f9a" in text
+        assert "Mentions: 1 live memory" in text
+
+        # Ambiguous alias returns disambiguation list
+        amb_text, amb_err = _call(ana, "entity", name="Jane")
+        assert not amb_err
+        assert "Multiple entities match" in amb_text
+        assert "person/jane-doe" in amb_text and "person/jane-roe" in amb_text
+
+        # neighbors formats source, predicate, target, since, evidence
+        nb_text, nb_err = _call(ana, "neighbors", entity="person/jane-doe", direction="out", depth=1)
+        assert not nb_err
+        assert "person/jane-doe -[reports_to]-> person/john-roe" in nb_text
+        assert "since 2026-07-01" in nb_text
+        assert "evidence ev_3f9a" in nb_text
+
+        # Cross-user entity reads report identically to missing
+        ben_ent, ben_err = _call(ben, "entity", name="person/jane-doe")
+        missing_ent, miss_err = _call(ana, "entity", name="person/jane-missing")
+        assert not ben_err and not miss_err
+        assert ben_ent == "No entity matching 'person/jane-doe'."
+        assert missing_ent == "No entity matching 'person/jane-missing'."
+        assert _call(ben, "neighbors", entity="person/jane-doe") == (
+            "No entity matching 'person/jane-doe'.", False
+        )
+
+        # Bad arguments return isError=True
+        assert _call(ana, "entity", name="  ")[1] is True
+        assert _call(ana, "neighbors", entity="person/jane-doe", depth=3)[1] is True
+
+        # memory_stats reports entity, edge, and open-flag counts scoped per user
+        ana_stats, err = _call(ana, "memory_stats")
+        assert not err
+        assert "Graph: 3 entities, 1 edges, 1 open flags." in ana_stats
+        ben_stats, err = _call(ben, "memory_stats")
+        assert not err
+        assert "Graph: 0 entities, 0 edges, 0 open flags." in ben_stats
+    finally:
+        client.close()
