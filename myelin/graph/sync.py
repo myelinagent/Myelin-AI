@@ -48,6 +48,8 @@ def _run_git(repo_path: Path, args: list[str]) -> str | None:
             ["git", "-C", str(repo_path), *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=15,
         )
@@ -58,7 +60,20 @@ def _run_git(repo_path: Path, args: list[str]) -> str | None:
     return proc.stdout
 
 
+def _git_repo_root(repo_path: Path) -> Path | None:
+    """Return the Git toplevel if ``repo_path`` is itself a Git repository root."""
+    out = _run_git(repo_path, ["rev-parse", "--show-toplevel"])
+    if not out:
+        return None
+    toplevel = Path(out.strip()).resolve()
+    if toplevel != repo_path.resolve():
+        return None
+    return toplevel
+
+
 def _git_head_info(repo_path: Path) -> tuple[str | None, datetime | None]:
+    if _git_repo_root(repo_path) is None:
+        return None, None
     out = _run_git(repo_path, ["log", "-1", "--format=%H%n%cI"])
     if not out:
         return None, None
@@ -74,7 +89,12 @@ def _git_head_info(repo_path: Path) -> tuple[str | None, datetime | None]:
 
 
 def _git_file_commit_timestamps(repo_path: Path) -> dict[str, datetime]:
-    """Return latest Git commit timestamp (UTC) per repo-relative POSIX path."""
+    """Return earliest Git commit timestamp (UTC) per repo-relative POSIX path.
+
+    Using the introducing commit timestamp ensures incremental sync across
+    multiple commits and drop-and-rebuild at ``HEAD`` produce identical
+    ``recorded_at`` values.
+    """
     out = _run_git(
         repo_path,
         [
@@ -100,7 +120,7 @@ def _git_file_commit_timestamps(repo_path: Path) -> dict[str, datetime]:
                 current_ts = parse_utc_timestamp(ts_str)
             except ValueError:
                 current_ts = None
-        elif current_ts is not None and line not in timestamps:
+        elif current_ts is not None:
             timestamps[line] = current_ts
     return timestamps
 
@@ -422,8 +442,14 @@ def sync_pages(
                         path=page.rel_path,
                         entity_id=page.entity_id,
                     )
-            if link_t_invalid is None and is_retired and entity_t_invalid is not None:
-                link_t_invalid = entity_t_invalid
+            if link_t_invalid is not None and link_t_invalid < link_t_valid:
+                _warn(
+                    "invalid_time_range",
+                    f"{page.rel_path}: link {link.rel!r} -> {link.to!r} has until "
+                    f"({link_t_invalid.isoformat()}) earlier than since ({link_t_valid.isoformat()}).",
+                    path=page.rel_path,
+                    entity_id=page.entity_id,
+                )
 
             resolved_links.append(
                 _ResolvedLink(
@@ -449,7 +475,7 @@ def sync_pages(
         for rl in resolved_links:
             by_pred[rl.link.rel].append(rl)
 
-        final_edges: list[Edge] = []
+        final_edges_by_id: dict[str, Edge] = {}
         for pred, group in by_pred.items():
             is_one = ontology.is_one_cardinality(pred) if ontology is not None else False
             if is_one and len(group) > 1:
@@ -482,26 +508,31 @@ def sync_pages(
                     # If prev_rl.t_invalid <= next_rl.t_valid: preserve earlier explicit until!
 
             for rl in group:
+                # Close any remaining open links on a retired page AFTER supersession
+                # so historically superseded one-predicate links keep their supersession
+                # boundary and do not emit spurious overlap warnings.
+                t_invalid = rl.t_invalid
+                if t_invalid is None and is_retired and entity_t_invalid is not None:
+                    t_invalid = entity_t_invalid
                 edge_id = deterministic_edge_id(
                     page.entity_id, rl.link.rel, rl.link.to, rl.t_valid
                 )
-                final_edges.append(
-                    Edge(
-                        id=edge_id,
-                        user_id=user_id,
-                        src_id=page.entity_id,
-                        predicate=rl.link.rel,
-                        dst_id=rl.link.to,
-                        origin=rl.link.origin,
-                        t_valid=rl.t_valid,
-                        recorded_at=rl.recorded_at,
-                        attrs=dict(rl.link.attrs),
-                        confidence=rl.link.confidence,
-                        event_id=rl.event_id,
-                        page_commit=head_commit,
-                        t_invalid=rl.t_invalid,
-                    )
+                final_edges_by_id[edge_id] = Edge(
+                    id=edge_id,
+                    user_id=user_id,
+                    src_id=page.entity_id,
+                    predicate=rl.link.rel,
+                    dst_id=rl.link.to,
+                    origin=rl.link.origin,
+                    t_valid=rl.t_valid,
+                    recorded_at=rl.recorded_at,
+                    attrs=dict(rl.link.attrs),
+                    confidence=rl.link.confidence,
+                    event_id=rl.event_id,
+                    page_commit=head_commit,
+                    t_invalid=t_invalid,
                 )
+        final_edges = list(final_edges_by_id.values())
 
         # Entity t_valid fallback chain:
         # 1. page front matter -> 2. earliest link t_valid -> 3. git commit ts -> 4. sync_now

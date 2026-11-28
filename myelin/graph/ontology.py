@@ -69,6 +69,14 @@ class Ontology:
         return False
 
 
+def _str_tuple(raw: Any, field_name: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError(f"{field_name} must be a list of strings, got {type(raw).__name__}")
+    return tuple(str(item).strip() for item in raw if item is not None and str(item).strip())
+
+
 def load_ontology(path: str | Path) -> Ontology:
     """Load and validate an ``ontology.yaml`` file."""
     yaml = _import_yaml()
@@ -98,8 +106,8 @@ def load_ontology(path: str | Path) -> Ontology:
                 entity_types[key] = EntityTypeSpec(name=key)
             elif isinstance(spec, dict):
                 storage = str(spec.get("storage") or "page").strip()
-                req = tuple(str(f) for f in (spec.get("required_fields") or ()))
-                opt = tuple(str(f) for f in (spec.get("optional_fields") or ()))
+                req = _str_tuple(spec.get("required_fields"), f"entity_types.{key}.required_fields")
+                opt = _str_tuple(spec.get("optional_fields"), f"entity_types.{key}.optional_fields")
                 desc = str(spec.get("description") or "")
                 entity_types[key] = EntityTypeSpec(
                     name=key,
@@ -129,9 +137,10 @@ def load_ontology(path: str | Path) -> Ontology:
             to_types: tuple[str, ...] = ()
             desc = ""
         elif isinstance(spec, dict):
-            cardinality = str(spec.get("cardinality") or "many").strip()
-            from_types = tuple(str(t) for t in (spec.get("from_types") or ()))
-            to_types = tuple(str(t) for t in (spec.get("to_types") or ()))
+            raw_card = spec.get("cardinality", "many")
+            cardinality = "" if raw_card is None else str(raw_card).strip()
+            from_types = _str_tuple(spec.get("from_types"), f"predicates.{key}.from_types")
+            to_types = _str_tuple(spec.get("to_types"), f"predicates.{key}.to_types")
             desc = str(spec.get("description") or "")
         else:
             raise ValueError(

@@ -782,3 +782,181 @@ def test_pr1_polish_close_entity_pipe_ids_and_temporal_validation():
         assert [(h, e.id) for h, e in hops] == [(1, "e1"), (2, "e2")]
     finally:
         backend.close()
+
+
+def test_retired_page_with_superseded_and_open_links_strict_and_multicommit_rebuild(tmp_path):
+    repo = tmp_path / "pages"
+    _init_git_repo(repo)
+    _write(repo / "ontology.yaml", ONTOLOGY_V01)
+    for slug, name in (("person/mgr-a", "Mgr A"), ("person/mgr-b", "Mgr B")):
+        _write(
+            repo / f"{slug}.md",
+            f"---\ntype: person\ntitle: {name}\nx-id: {slug}\ngenerated: 2026-01-01\n---\n\n# {name}\n",
+        )
+    # Active page with planned x-end MUST remain live (not retired) and empty ## Summary
+    # MUST NOT bleed into ## Notes.
+    _write(
+        repo / "project" / "planned.md",
+        """\
+---
+type: project
+title: Planned Project
+x-id: project/planned
+x-status: active
+x-end: 2027-01-01
+generated: 2026-01-01
+---
+
+# Planned Project
+
+## Summary
+
+## Notes
+
+Should not bleed into summary.
+""",
+    )
+    # Retired page with two historical one-cardinality links (neither with explicit until)
+    _write(
+        repo / "person" / "departed.md",
+        """\
+---
+type: person
+title: Departed Member
+x-id: person/departed
+x-status: retired
+until: 2026-12-01
+x-links:
+  - {rel: reports_to, to: person/mgr-a, since: 2026-01-01, origin: stated}
+  - {rel: reports_to, to: person/mgr-b, since: 2026-06-01, origin: stated}
+generated: 2026-01-01
+---
+
+# Departed Member
+""",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "Commit 1", date_iso="2026-01-02T00:00:00+00:00")
+
+    client = MemoryClient(db_path=":memory:", user_id="u1")
+    try:
+        # Strict sync succeeds cleanly: no spurious overlapping_one_predicate warning!
+        r1 = client.sync_pages(repo, strict=True)
+        assert r1.warnings == []
+        assert r1.entities_retired == 1
+
+        backend = client._backend
+        assert isinstance(backend, SqliteBackend)
+
+        # Planned active project with x-end is live and has empty summary
+        planned = backend.get_entity("project/planned", user_id="u1")
+        assert planned is not None
+        assert planned.t_invalid is None
+        assert planned.summary == ""
+
+        # Departed member's earlier reports_to closed at 2026-06-01, later closed at retirement 2026-12-01
+        dep_edges = {
+            e.dst_id: e
+            for e in backend.list_edges(
+                user_id="u1", entity_id="person/departed", direction="out", include_closed=True
+            )
+        }
+        assert dep_edges["person/mgr-a"].t_invalid == datetime(2026, 6, 1, 0, 0, tzinfo=UTC)
+        assert dep_edges["person/mgr-b"].t_invalid == datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+
+        # Multi-commit edit on person/mgr-a -> incremental sync vs drop-and-rebuild stay identical!
+        _write(
+            repo / "person" / "mgr-a.md",
+            """\
+---
+type: person
+title: Mgr A
+x-id: person/mgr-a
+x-links:
+  - {rel: works_with, to: person/mgr-b, since: 2026-02-01, origin: stated, confidence: null}
+generated: 2026-01-01
+---
+
+# Mgr A
+""",
+        )
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "Commit 2 edit mgr-a", date_iso="2026-02-05T00:00:00+00:00")
+
+        client.sync_pages(repo, strict=True)
+        snap_incremental = _snapshot_graph_tables(backend)
+
+        cur = backend._conn.cursor()
+        for tbl in ("mentions", "flags", "edges", "entity_aliases", "entities"):
+            cur.execute(f"DROP TABLE {tbl}")
+        backend._conn.commit()
+        backend._apply_migrations()
+
+        client.sync_pages(repo, strict=True)
+        assert _snapshot_graph_tables(backend) == snap_incremental
+    finally:
+        client.close()
+
+
+def test_ontology_warnings_overlap_duplicate_tvalid_and_malformed_pages(tmp_path):
+    repo = tmp_path / "pages"
+    _write(repo / "ontology.yaml", ONTOLOGY_V01)
+    _write(repo / "notes.md", "# Plain notes without front matter\nJust text.\n")
+    _write(repo / "broken.md", "---\ntype: person\n---\n# Missing x-id\n")
+    _write(
+        repo / "person" / "mgr1.md",
+        "---\ntype: person\ntitle: M1\nx-id: person/mgr1\ngenerated: 2026-01-01\n---\n# M1\n",
+    )
+    _write(
+        repo / "person" / "mgr2.md",
+        "---\ntype: person\ntitle: M2\nx-id: person/mgr2\ngenerated: 2026-01-01\n---\n# M2\n",
+    )
+    _write(
+        repo / "tool" / "hammer.md",
+        "---\ntype: tool\ntitle: Hammer\nx-id: tool/hammer\ngenerated: 2026-01-01\n---\n# Hammer\n",
+    )
+    _write(
+        repo / "widget" / "odd.md",
+        """\
+---
+type: gadget
+title: Odd Widget
+x-id: widget/odd
+x-links:
+  - {rel: invents, to: tool/hammer, since: 2026-05-01, until: 2026-04-01, origin: rumor}
+generated: 2026-01-01
+---
+# Odd Widget
+""",
+    )
+    _write(
+        repo / "person" / "conflicted.md",
+        """\
+---
+type: person
+title: Conflicted
+x-id: person/conflicted
+x-links:
+  - {rel: reports_to, to: tool/hammer, since: 2026-01-01, until: 2026-08-01, origin: stated}
+  - {rel: reports_to, to: person/mgr1, since: 2026-06-01, origin: stated}
+  - {rel: reports_to, to: person/mgr2, since: 2026-06-01, origin: stated}
+generated: 2026-01-01
+---
+# Conflicted
+""",
+    )
+
+    client = MemoryClient(db_path=":memory:", user_id="u1")
+    try:
+        report = client.sync_pages(repo, strict=False)
+        codes = {w.code for w in report.warnings}
+        assert "invalid_page" in codes
+        assert "unknown_entity_type" in codes
+        assert "unknown_predicate" in codes
+        assert "unknown_origin" in codes
+        assert "invalid_time_range" in codes
+        assert "ontology_type_mismatch" in codes
+        assert "overlapping_one_predicate" in codes
+        assert "duplicate_one_predicate_t_valid" in codes
+    finally:
+        client.close()

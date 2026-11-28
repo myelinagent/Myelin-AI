@@ -111,7 +111,7 @@ def extract_summary(body: str) -> str:
     """
     lines = body.splitlines()
 
-    def _first_paragraph(start: int) -> str:
+    def _first_paragraph(start: int, *, stop_at_heading: bool) -> str:
         buf: list[str] = []
         for raw in lines[start:]:
             stripped = raw.strip()
@@ -120,7 +120,7 @@ def extract_summary(body: str) -> str:
                     break
                 continue
             if _ANY_HEADING_RE.match(stripped):
-                if buf:
+                if buf or stop_at_heading:
                     break
                 continue
             buf.append(stripped)
@@ -128,11 +128,8 @@ def extract_summary(body: str) -> str:
 
     for idx, raw in enumerate(lines):
         if _SUMMARY_HEADING_RE.match(raw.strip()):
-            para = _first_paragraph(idx + 1)
-            if para:
-                return para
-            break
-    return _first_paragraph(0)
+            return _first_paragraph(idx + 1, stop_at_heading=True)
+    return _first_paragraph(0, stop_at_heading=False)
 
 
 def _extract_h1(body: str) -> str | None:
@@ -223,7 +220,12 @@ def parse_page(path: Path, *, root: Path) -> ParsedPage | None:
             break
 
     until_raw = None
-    for key in ("until", "x-until", "t_invalid", "x-retired-at", "x-end"):
+    until_keys = (
+        ("until", "x-until", "t_invalid", "x-retired-at", "x-end")
+        if status == "retired"
+        else ("until", "x-until", "t_invalid", "x-retired-at")
+    )
+    for key in until_keys:
         if data.get(key) is not None:
             until_raw = data[key]
             break
@@ -243,11 +245,14 @@ def parse_page(path: Path, *, root: Path) -> ParsedPage | None:
         origin = str(entry.get("origin") or "stated").strip() or "stated"
         raw_source = entry.get("source")
         source = str(raw_source).strip() if raw_source is not None and str(raw_source).strip() else None
-        raw_conf = entry.get("confidence", 0.5)
-        try:
-            confidence = float(raw_conf)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"x-links[{idx}].confidence must be a number") from exc
+        raw_conf = entry.get("confidence")
+        if raw_conf is None:
+            confidence = 0.5
+        else:
+            try:
+                confidence = float(raw_conf)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"x-links[{idx}].confidence must be a number") from exc
 
         extra_attrs: dict[str, Any] = {}
         raw_attrs = entry.get("attrs")
