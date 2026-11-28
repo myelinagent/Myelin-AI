@@ -91,6 +91,10 @@ openai = [
 google = [
     "google-genai>=0.3",
 ]
+# Knowledge-graph OKF page sync (YAML front matter and ontology.yaml).
+graph = [
+    "pyyaml>=6.0",
+]
 
 [project.urls]
 Homepage = "https://github.com/myelinagent/Myelin-AI"

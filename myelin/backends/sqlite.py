@@ -367,6 +367,14 @@ def _require_non_empty(value: str, field_name: str) -> str:
     return value
 
 
+def _require_datetime(value: datetime | None, field_name: str) -> datetime:
+    if not isinstance(value, datetime):
+        raise ValueError(f"{field_name} must be a datetime")
+    norm = _normalize_utc(value)
+    assert norm is not None
+    return norm
+
+
 def _temporal_sql(
     table_alias: str,
     as_of: datetime | None,
@@ -1431,9 +1439,12 @@ class SqliteBackend:
         _require_non_empty(entity.type, "entity.type")
         _require_non_empty(entity.name, "entity.name")
 
-        t_valid = _normalize_utc(entity.t_valid)
-        assert t_valid is not None
-        t_invalid = _normalize_utc(entity.t_invalid)
+        t_valid = _require_datetime(entity.t_valid, "entity.t_valid")
+        t_invalid = (
+            _require_datetime(entity.t_invalid, "entity.t_invalid")
+            if entity.t_invalid is not None
+            else None
+        )
         raw_aliases = entity.aliases if aliases is None else aliases
         norm_aliases = tuple(
             sorted(
@@ -1586,7 +1597,7 @@ class SqliteBackend:
     def close_entity(
         self, entity_id: str, *, user_id: str, t_invalid: datetime
     ) -> bool:
-        t_iso = _dt_to_utc_iso(t_invalid)
+        t_iso = _require_datetime(t_invalid, "t_invalid").isoformat()
         with self._lock:
             cur = self._conn.cursor()
             cur.execute(
@@ -1595,6 +1606,7 @@ class SqliteBackend:
                 (t_iso, user_id, entity_id),
             )
             if cur.rowcount == 0:
+                self._conn.rollback()
                 return False
             cur.execute(
                 "UPDATE edges SET t_invalid = ? "
@@ -1638,10 +1650,13 @@ class SqliteBackend:
                 f"invalid edge origin {edge.origin!r}; expected one of {sorted(_VALID_EDGE_ORIGINS)}"
             )
 
-        t_valid = _normalize_utc(edge.t_valid)
-        recorded_at = _normalize_utc(edge.recorded_at)
-        assert t_valid is not None and recorded_at is not None
-        t_invalid = _normalize_utc(edge.t_invalid)
+        t_valid = _require_datetime(edge.t_valid, "edge.t_valid")
+        recorded_at = _require_datetime(edge.recorded_at, "edge.recorded_at")
+        t_invalid = (
+            _require_datetime(edge.t_invalid, "edge.t_invalid")
+            if edge.t_invalid is not None
+            else None
+        )
         attrs_json = json.dumps(dict(edge.attrs))
 
         with self._lock:
@@ -1702,7 +1717,7 @@ class SqliteBackend:
     def close_edge(
         self, edge_id: str, *, user_id: str, t_invalid: datetime
     ) -> bool:
-        t_iso = _dt_to_utc_iso(t_invalid)
+        t_iso = _require_datetime(t_invalid, "t_invalid").isoformat()
         with self._lock:
             cur = self._conn.cursor()
             cur.execute(
@@ -1712,6 +1727,46 @@ class SqliteBackend:
             )
             self._conn.commit()
             return cur.rowcount > 0
+
+    def get_events(self, event_ids: Sequence[str]) -> dict[str, Event]:
+        """Load stored Event records by id. Unknown ids are omitted."""
+        if not event_ids:
+            return {}
+        with self._lock:
+            return self._load_events(event_ids)
+
+    def prune_entity_edges(
+        self,
+        src_id: str,
+        keep_edge_ids: Sequence[str],
+        *,
+        user_id: str,
+    ) -> int:
+        """Delete edges for ``(user_id, src_id)`` not in ``keep_edge_ids``.
+
+        Used by page sync so reverting a page commit removes edges that are no
+        longer declared on the page while surviving edges keep ``recorded_at``.
+        """
+        keep = set(keep_edge_ids)
+        with self._lock:
+            cur = self._conn.cursor()
+            rows = cur.execute(
+                "SELECT id FROM edges WHERE user_id = ? AND src_id = ?",
+                (user_id, src_id),
+            ).fetchall()
+            to_delete = [r[0] for r in rows if r[0] not in keep]
+            if not to_delete:
+                return 0
+            deleted = 0
+            for chunk in _chunks(to_delete):
+                cur.execute(
+                    "DELETE FROM edges WHERE user_id = ? AND src_id = ? "
+                    f"AND id IN ({_placeholders(len(chunk))})",
+                    [user_id, src_id, *chunk],
+                )
+                deleted += cur.rowcount
+            self._conn.commit()
+            return deleted
 
     def list_edges(
         self,
@@ -1800,12 +1855,12 @@ class SqliteBackend:
 
         sql = f"""
             WITH RECURSIVE walk(node, depth, path, edge_id) AS (
-                SELECT ?, 0, '|' || ? || '|', NULL
+                SELECT ?, 0, char(31) || ? || char(31), NULL
                 UNION ALL
                 SELECT
                     {next_node},
                     w.depth + 1,
-                    w.path || ({next_node}) || '|',
+                    w.path || ({next_node}) || char(31),
                     e.id
                 FROM walk w
                 CROSS JOIN edges e
@@ -1813,7 +1868,7 @@ class SqliteBackend:
                  AND {dir_cond}
                 WHERE w.depth < ?
                   {extra_sql}
-                  AND instr(w.path, '|' || ({next_node}) || '|') = 0
+                  AND instr(w.path, char(31) || ({next_node}) || char(31)) = 0
             ),
             dedup AS (
                 SELECT edge_id, MIN(depth) AS min_depth

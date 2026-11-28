@@ -24,6 +24,8 @@ __all__ = [
     "SearchResult",
     "SearchTelemetry",
     "SessionHandle",
+    "SyncReport",
+    "SyncWarning",
 ]
 
 
@@ -339,3 +341,27 @@ class GraphStats:
     edges: int = 0
     mentions: int = 0
     open_flags: int = 0
+
+
+@dataclass(frozen=True)
+class SyncWarning:
+    """Structured non-fatal warning produced during ``sync_pages()``."""
+
+    code: str
+    message: str
+    path: str | None = None
+    entity_id: str | None = None
+
+
+@dataclass
+class SyncReport:
+    """Summary returned by ``MemoryClient.sync_pages()``."""
+
+    pages_scanned: int = 0
+    entities_synced: int = 0
+    entities_retired: int = 0
+    edges_synced: int = 0
+    edges_closed: int = 0
+    edges_pruned: int = 0
+    commit: str | None = None
+    warnings: list[SyncWarning] = field(default_factory=list)
