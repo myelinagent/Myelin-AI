@@ -27,7 +27,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -53,6 +53,7 @@ from myelin.backend import Backend, GraphBackend
 from myelin.backends.sqlite import SqliteBackend
 from myelin.context import fit_to_budget, with_excerpts
 from myelin.types import (
+    AmbiguousEntityError,
     ApoptosisReport,
     ConsolidationReport,
     Edge,
@@ -61,6 +62,7 @@ from myelin.types import (
     Event,
     GraphStats,
     Memory,
+    MentionLinkReport,
     NeighborsResult,
     ObservedTurn,
     SearchResult,
@@ -683,6 +685,7 @@ class MemoryClient:
         modes: tuple[str, ...] = ("long_term",),
         include_quarantined: bool = False,
         include_superseded: bool = False,
+        about: str | None = None,
     ) -> list[SearchResult]:
         """Semantic-ish lexical search over the substrate.
 
@@ -740,12 +743,33 @@ class MemoryClient:
         if as_of is not None and as_of.tzinfo is None:
             as_of = as_of.replace(tzinfo=UTC)
 
+        allowed_ids: frozenset[str] | None = None
+        if about is not None:
+            about_clean = about.strip()
+            if not about_clean:
+                raise ValueError("about must be a non-empty string")
+            graph_backend = self._require_graph_backend()
+            matches = self._resolve_entity(about_clean, user_id=scope, as_of=as_of)
+            if not matches:
+                return []
+            if len(matches) > 1:
+                raise AmbiguousEntityError(about_clean, tuple(matches))
+            allowed_ids = frozenset(
+                graph_backend.mentions_for_entity(
+                    matches[0].id, user_id=scope, live_only=True
+                )
+            )
+            if not allowed_ids:
+                return []
+
         # Embed the query once, for the long-term tier's vector channel.
         long_term_extra: dict[str, Any] = {}
         if include_quarantined:
             long_term_extra["include_quarantined"] = True
         if include_superseded:
             long_term_extra["include_superseded"] = True
+        if allowed_ids is not None:
+            long_term_extra["allowed_ids"] = allowed_ids
         if "long_term" in effective_modes and self._vectors_enabled():
             query_vector = self._embed(query)
             if query_vector is not None:
@@ -790,6 +814,8 @@ class MemoryClient:
 
             new_hits_this_tier = 0
             for hit in tier_hits:
+                if allowed_ids is not None and hit.memory.id not in allowed_ids:
+                    continue
                 if hit.memory.id in seen_ids:
                     continue
                 seen_ids.add(hit.memory.id)
@@ -837,6 +863,7 @@ class MemoryClient:
         modes: tuple[str, ...] = ("long_term",),
         include_quarantined: bool = False,
         include_superseded: bool = False,
+        about: str | None = None,
     ) -> list[SearchResult]:
         """Search, keeping as many top results as fit in ``token_budget``.
 
@@ -876,6 +903,7 @@ class MemoryClient:
             modes=modes,
             include_quarantined=include_quarantined,
             include_superseded=include_superseded,
+            about=about,
         )
         if max_result_tokens is not None:
             hits = with_excerpts(
@@ -1825,6 +1853,45 @@ class MemoryClient:
             entity=resolved,
             hops=tuple(hops),
             matches=(resolved,),
+        )
+
+    def link_mentions(
+        self,
+        *,
+        user_id: str | None = None,
+        since: datetime | date | str | None = None,
+        entity_ids: Sequence[str] | None = None,
+        rescan: bool = False,
+    ) -> MentionLinkReport:
+        """Zero-LLM alias pass linking live memories to unambiguous entities."""
+        from myelin.graph.mentions import link_mentions as _link_mentions
+
+        graph_backend = self._require_graph_backend()
+        uid = user_id or self._user_id
+        since_dt: datetime | None = None
+        if since is not None:
+            if isinstance(since, datetime):
+                since_dt = since.replace(tzinfo=UTC) if since.tzinfo is None else since.astimezone(UTC)
+            elif isinstance(since, date):
+                since_dt = datetime(since.year, since.month, since.day, 0, 0, 0, tzinfo=UTC)
+            elif isinstance(since, str):
+                text = since.strip()
+                if not text:
+                    raise ValueError("since string is empty")
+                if len(text) == 10 and text[4] == "-" and text[7] == "-":
+                    d = date.fromisoformat(text)
+                    since_dt = datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=UTC)
+                else:
+                    parsed = datetime.fromisoformat(text)
+                    since_dt = parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+            else:
+                raise ValueError(f"unsupported since value {since!r}")
+        return _link_mentions(
+            graph_backend,
+            user_id=uid,
+            since=since_dt,
+            entity_ids=entity_ids,
+            rescan=rescan,
         )
 
     def graph_stats(self, *, user_id: str | None = None) -> GraphStats:
