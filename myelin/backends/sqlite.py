@@ -988,7 +988,7 @@ class SqliteBackend:
                     rows = self._conn.execute(sql, [match, user_id, *chunk]).fetchall()
                     ranked_rows.extend((float(r[0]), str(r[1])) for r in rows)
                 ranked_rows.sort(key=lambda item: (item[0], item[1]))
-                if current_only:
+                if current_only and healthy_only:
                     ranked_rows = ranked_rows[:top_k]
                 memories = {m.id: m for m in self.get_batch([mid for _, mid in ranked_rows])}
             results: list[SearchResult] = []
@@ -1105,6 +1105,20 @@ class SqliteBackend:
             existing.metadata = new_meta
             return existing
 
+    def _clamp_mention_watermark(self, cur: sqlite3.Cursor) -> None:
+        """Clamp persisted mention-scan rowid watermarks after deleting from memories.
+
+        SQLite reuses the highest rowid when the tail row is deleted from a table
+        without AUTOINCREMENT; clamping to COALESCE(MAX(rowid), 0) guarantees the
+        next inserted memory is never skipped by incremental link_mentions().
+        """
+        cur.execute(
+            "UPDATE graph_meta "
+            "SET value = CAST(MIN(CAST(value AS INTEGER), "
+            "    COALESCE((SELECT MAX(rowid) FROM memories), 0)) AS TEXT) "
+            "WHERE key = 'mention_scan_rowid'"
+        )
+
     def delete(self, memory_id: str) -> bool:
         # Hard delete — for caller-initiated removal. Apoptosis uses
         # `transition_state(... new_state='tombstoned')` which preserves
@@ -1113,7 +1127,10 @@ class SqliteBackend:
         with self._lock:
             cur = self._conn.cursor()
             cur.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
-            deleted = cur.rowcount
+            deleted_live = cur.rowcount
+            deleted = deleted_live
+            if deleted_live > 0:
+                self._clamp_mention_watermark(cur)
             self._unindex(cur, memory_id)
             self._drop_vector(cur, memory_id)
             cur.execute("DELETE FROM tombstones WHERE id = ?", (memory_id,))
@@ -1209,6 +1226,7 @@ class SqliteBackend:
                      cite_correct, cite_incorrect, last_cited),
                 )
                 cur.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+                self._clamp_mention_watermark(cur)
                 self._unindex(cur, memory_id)
                 self._drop_vector(cur, memory_id)
                 self._conn.commit()

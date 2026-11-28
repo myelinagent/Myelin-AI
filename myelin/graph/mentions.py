@@ -181,6 +181,9 @@ def link_mentions(
             if (rescan or targeted)
             else backend.memories_without_mentions(user_id=user_id)
         )
+        mems = [m for m in mems if m.health_state != "tombstoned"]
+        if since is not None:
+            mems = [m for m in mems if m.t_valid >= since]
         rows = [(None, mem) for mem in mems]
 
     if not rows:
@@ -203,8 +206,10 @@ def link_mentions(
             max_rowid = rowid
         if not lengths:
             continue
-        text = f"{mem.content}\n{mem.index_text}" if mem.index_text else mem.content
-        for entity_id in sorted(_find_mentioned_entities(text, by_length, lengths)):
+        matched_ids = _find_mentioned_entities(mem.content, by_length, lengths)
+        if mem.index_text:
+            matched_ids |= _find_mentioned_entities(mem.index_text, by_length, lengths)
+        for entity_id in sorted(matched_ids):
             to_insert.append(
                 Mention(
                     memory_id=mem.id,

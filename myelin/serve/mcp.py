@@ -264,7 +264,12 @@ class MemoryServer:
         else:
             budget = max(100, budget_raw)
         raw_about = args.get("about")
-        about = str(raw_about).strip() if raw_about is not None and str(raw_about).strip() else None
+        if raw_about is None:
+            about = None
+        elif not isinstance(raw_about, str) or not raw_about.strip():
+            raise ToolError("about must be a non-empty string")
+        else:
+            about = raw_about.strip()
         if about is not None:
             try:
                 resolved = self.client.entity(about, user_id=self.user_id)

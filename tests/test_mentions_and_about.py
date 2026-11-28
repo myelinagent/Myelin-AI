@@ -196,6 +196,31 @@ def test_link_mentions_incremental_watermark_since_and_targeted_entity_rescan():
         r_since = client.link_mentions(since="2026-06-03")
         assert r_since.memories_scanned == 2
         assert r_since.mentions_added == 0  # already linked
+
+        # Deleting or tombstoning the tail memory must clamp watermark so a new
+        # memory reusing the same SQLite rowid is NOT skipped!
+        tail_del = client.add("Tail memory to delete.", t_valid=_dt(5))
+        assert client.link_mentions().memories_scanned == 1
+        assert client.delete(tail_del.id) is True
+        reused_after_del = client.add("Orion mentioned in reused rowid after delete.", t_valid=_dt(6))
+        r_after_del = client.link_mentions()
+        assert r_after_del.memories_scanned == 1
+        assert r_after_del.mentions_added == 1
+        assert reused_after_del.id in backend.mentions_for_entity("project/orion", user_id="u1")
+
+        tail_tomb = client.add("Tail memory to tombstone.", t_valid=_dt(7))
+        assert client.link_mentions().memories_scanned == 1
+        backend.transition_state(tail_tomb.id, new_state="tombstoned")
+        reused_after_tomb = client.add("Nova mentioned in reused rowid after tombstone.", t_valid=_dt(8))
+        r_after_tomb = client.link_mentions()
+        assert r_after_tomb.memories_scanned == 1
+        assert r_after_tomb.mentions_added == 1
+        assert reused_after_tomb.id in backend.mentions_for_entity("project/nova", user_id="u1")
+
+        # rescan=True scans all live memories
+        r_rescan = client.link_mentions(rescan=True)
+        assert r_rescan.memories_scanned == 6
+        assert r_rescan.mentions_added == 0
     finally:
         client.close()
 
@@ -274,5 +299,42 @@ def test_recall_about_lexical_hybrid_prefilter_edge_cases_and_no_regression():
         assert [(h.memory.id, h.score) for h in unchanged] == [
             (h.memory.id, h.score) for h in baseline
         ]
+
+        # Warm _vector_cache slice branch: unfiltered hybrid search first warms cache,
+        # then about="Orion" slices the cached vectors cleanly.
+        assert len(client.recall("urgent deploy")) >= 1
+        assert [h.memory.id for h in client.recall("urgent deploy", about="Orion")] == [m_orion.id]
+
+        # Empty/whitespace about raises ValueError
+        with pytest.raises(ValueError, match="about"):
+            client.recall("deploy", about="   ")
+
+        # Non-FTS fallback respects allowed_ids
+        backend._fts = False
+        try:
+            hits_no_fts = lexical_client.search("urgent deploy", top_k=5, about="Orion")
+            assert [h.memory.id for h in hits_no_fts] == [m_orion.id]
+        finally:
+            backend._fts = True
+
+        # Cross-user isolation on link_mentions and recall(about=...)
+        backend.upsert_entity(
+            Entity(id="project/orion", user_id="u2", type="project", name="Orion", t_valid=t0)
+        )
+        m_u2 = client.add("Orion belongs to user two deploy.", user_id="u2")
+        r_u2 = client.link_mentions(user_id="u2")
+        assert r_u2.memories_scanned == 1 and r_u2.mentions_added == 1
+        assert [h.memory.id for h in client.recall("deploy", about="Orion", user_id="u2")] == [
+            m_u2.id
+        ]
+        assert m_u2.id not in {
+            h.memory.id for h in client.recall("deploy", about="Orion", user_id="u1")
+        }
+
+        # Cross-field boundary: content ending with "Jane" + index_text starting with "Doe"
+        # must NOT falsely combine into "Jane Doe"!
+        m_cross = client.add("Spoke with Jane", index_text="Doe reviewed metrics", user_id="u1")
+        client.link_mentions(user_id="u1")
+        assert backend.mentions_for_memory(m_cross.id, user_id="u1") == []
     finally:
         client.close()

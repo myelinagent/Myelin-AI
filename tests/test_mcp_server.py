@@ -370,5 +370,9 @@ def test_graph_read_tools_entity_neighbors_isolation_and_stats():
 
         about_no_mem, err = _call(ana, "recall", query="shipped", about="person/john-roe")
         assert not err and about_no_mem == "No memories match."
+
+        # Empty/whitespace or non-string about returns isError=True (never silently unfiltered)
+        assert _call(ana, "recall", query="shipped", about="   ")[1] is True
+        assert _call(ana, "recall", query="shipped", about=123)[1] is True
     finally:
         client.close()
