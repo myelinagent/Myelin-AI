@@ -99,7 +99,7 @@ def test_initialize_lists_tools_and_notifications_are_accepted(served):
         token=ANA,
     )
     assert status == 200 and [r["id"] for r in reply] == [2, 3]
-    assert len(reply[1]["result"]["tools"]) == 5
+    assert len(reply[1]["result"]["tools"]) == 7
 
 
 def test_each_token_sees_only_its_own_memories(served):
@@ -118,7 +118,9 @@ def test_each_token_sees_only_its_own_memories(served):
         "Recorded: 1 used, 0 not used.", False,
     )
     # Nothing about where the store is kept leaves the server.
-    assert _tool(served, ANA, "memory_stats")[0] == "1 memories. Search: lexical (words)."
+    assert _tool(served, ANA, "memory_stats")[0] == (
+        "1 memories. Graph: 0 entities, 0 edges, 0 open flags. Search: lexical (words)."
+    )
 
 
 def test_other_methods_paths_and_origins_are_refused(served):

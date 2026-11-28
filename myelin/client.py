@@ -28,7 +28,7 @@ import hashlib
 import logging
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -55,8 +55,13 @@ from myelin.context import fit_to_budget, with_excerpts
 from myelin.types import (
     ApoptosisReport,
     ConsolidationReport,
+    Edge,
+    Entity,
+    EntityResult,
     Event,
+    GraphStats,
     Memory,
+    NeighborsResult,
     ObservedTurn,
     SearchResult,
     SearchTelemetry,
@@ -1705,6 +1710,129 @@ class MemoryClient:
             now=self._now(),
         )
 
+    def _resolve_entity(
+        self,
+        name: str,
+        *,
+        user_id: str,
+        as_of: datetime | None = None,
+    ) -> list[Entity]:
+        """Resolve an entity query by exact id, exact name, or normalized alias."""
+        graph_backend = self._require_graph_backend()
+        raw = name.strip()
+        if not raw:
+            return []
+        exact = graph_backend.get_entity(raw, user_id=user_id, as_of=as_of)
+        if exact is not None:
+            return [exact]
+        matches = graph_backend.find_entities(raw, user_id=user_id, as_of=as_of)
+        if len(matches) > 1:
+            exact_name = [m for m in matches if m.name.strip().lower() == raw.lower()]
+            if exact_name:
+                return exact_name
+        return matches
+
+    def entity(
+        self,
+        name: str,
+        *,
+        user_id: str | None = None,
+        as_of: datetime | date | str | None = None,
+    ) -> EntityResult | None:
+        """Look up an entity by id, name, or alias with links and live mention count.
+
+        Returns ``None`` when no entity matches for ``user_id``.
+        When multiple entities match an ambiguous name/alias, returns an
+        :class:`EntityResult` with ``ambiguous=True`` and ``matches`` populated.
+        """
+        graph_backend = self._require_graph_backend()
+        uid = user_id or self._user_id
+        as_of_dt = _normalize_as_of(as_of)
+        matches = self._resolve_entity(name, user_id=uid, as_of=as_of_dt)
+        if not matches:
+            return None
+        if len(matches) > 1:
+            return EntityResult(entity=None, matches=tuple(matches))
+
+        resolved = matches[0]
+        edges = graph_backend.list_edges(
+            user_id=uid,
+            entity_id=resolved.id,
+            direction="both",
+            as_of=as_of_dt,
+            include_closed=False,
+        )
+        grouped: dict[str, list[Edge]] = {}
+        for edge in edges:
+            grouped.setdefault(edge.predicate, []).append(edge)
+        links = {pred: tuple(grouped[pred]) for pred in sorted(grouped)}
+        mention_ids = graph_backend.mentions_for_entity(
+            resolved.id, user_id=uid, live_only=True
+        )
+        return EntityResult(
+            entity=resolved,
+            links=links,
+            mention_count=len(mention_ids),
+            matches=(resolved,),
+        )
+
+    def neighbors(
+        self,
+        entity: str,
+        *,
+        predicate: str | None = None,
+        direction: str = "both",
+        depth: int = 1,
+        as_of: datetime | date | str | None = None,
+        limit: int = 100,
+        user_id: str | None = None,
+    ) -> NeighborsResult:
+        """Traverse 1- or 2-hop graph relationships around ``entity``.
+
+        Validates ``direction`` in ``{"out", "in", "both"}`` and ``depth`` in
+        ``{1, 2}``. Enforces ``as_of`` at every hop and strict ``user_id``
+        isolation.
+        """
+        graph_backend = self._require_graph_backend()
+        if direction not in {"out", "in", "both"}:
+            raise ValueError(
+                f"invalid direction {direction!r}; expected one of ['both', 'in', 'out']"
+            )
+        if isinstance(depth, bool) or not isinstance(depth, int) or depth not in (1, 2):
+            raise ValueError(f"invalid depth {depth!r}; expected 1 or 2")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ValueError(f"invalid limit {limit!r}; expected non-negative integer")
+
+        uid = user_id or self._user_id
+        as_of_dt = _normalize_as_of(as_of)
+        matches = self._resolve_entity(entity, user_id=uid, as_of=as_of_dt)
+        if not matches:
+            return NeighborsResult(entity=None)
+        if len(matches) > 1:
+            return NeighborsResult(entity=None, matches=tuple(matches))
+
+        resolved = matches[0]
+        hops = graph_backend.neighbors(
+            resolved.id,
+            user_id=uid,
+            predicate=predicate,
+            direction=direction,
+            depth=depth,
+            as_of=as_of_dt,
+            limit=limit,
+        )
+        return NeighborsResult(
+            entity=resolved,
+            hops=tuple(hops),
+            matches=(resolved,),
+        )
+
+    def graph_stats(self, *, user_id: str | None = None) -> GraphStats:
+        """Return summary counts of entities, edges, mentions, and open flags."""
+        graph_backend = self._require_graph_backend()
+        uid = user_id or self._user_id
+        return graph_backend.graph_stats(user_id=uid)
+
     # ---- diagnostic helpers (not part of the 7) ----------------
 
     def close(self) -> None:
@@ -1784,6 +1912,31 @@ def _make_dropped_memory(user_id: str, content: str, gate_meta: dict) -> Memory:
         health_state="tombstoned",
         quarantine_entered_at=None,
     )
+
+
+def _normalize_as_of(as_of: datetime | date | str | None) -> datetime | None:
+    """Normalize an ``as_of`` date, datetime, or ISO string to UTC.
+
+    Bare dates (``date`` instances or ``YYYY-MM-DD`` strings) normalize to
+    end-of-day UTC (``23:59:59+00:00``) so edges valid on that day are visible
+    while edges with ``until`` on that day (``00:00:00+00:00``) are closed.
+    """
+    if as_of is None:
+        return None
+    if isinstance(as_of, datetime):
+        return as_of.replace(tzinfo=UTC) if as_of.tzinfo is None else as_of.astimezone(UTC)
+    if isinstance(as_of, date):
+        return datetime(as_of.year, as_of.month, as_of.day, 23, 59, 59, tzinfo=UTC)
+    if isinstance(as_of, str):
+        text = as_of.strip()
+        if not text:
+            raise ValueError("as_of string is empty")
+        if len(text) == 10 and text[4] == "-" and text[7] == "-":
+            d = date.fromisoformat(text)
+            return datetime(d.year, d.month, d.day, 23, 59, 59, tzinfo=UTC)
+        parsed = datetime.fromisoformat(text)
+        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    raise ValueError(f"unsupported as_of value {as_of!r} ({type(as_of).__name__})")
 
 
 def _event_from_dict(d: dict) -> Event:

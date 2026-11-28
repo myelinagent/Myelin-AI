@@ -6,20 +6,23 @@ boundary so callers never see vendored cortex internals.
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, overload
 
 __all__ = [
     "ApoptosisReport",
     "ConsolidationReport",
     "Edge",
     "Entity",
+    "EntityResult",
     "Event",
     "Flag",
     "GraphStats",
     "Memory",
     "Mention",
+    "NeighborsResult",
     "ObservedTurn",
     "SearchResult",
     "SearchTelemetry",
@@ -341,6 +344,66 @@ class GraphStats:
     edges: int = 0
     mentions: int = 0
     open_flags: int = 0
+
+
+@dataclass(frozen=True)
+class EntityResult:
+    """Result of ``MemoryClient.entity()``.
+
+    When ``ambiguous`` is True, ``entity`` is None and ``matches`` lists the
+    candidate entities for disambiguation.
+    """
+
+    entity: Entity | None
+    links: dict[str, tuple[Edge, ...]] = field(default_factory=dict)
+    mention_count: int = 0
+    matches: tuple[Entity, ...] = ()
+
+    @property
+    def ambiguous(self) -> bool:
+        return self.entity is None and len(self.matches) > 1
+
+
+@dataclass(frozen=True)
+class NeighborsResult:
+    """Result of ``MemoryClient.neighbors()``.
+
+    Iterable over ``(depth, Edge)`` hops; also exposes ``entity``, ``matches``,
+    ``found``, and ``ambiguous`` so callers can distinguish missing entities
+    from ambiguous aliases without exception handling.
+    """
+
+    entity: Entity | None
+    hops: tuple[tuple[int, Edge], ...] = ()
+    matches: tuple[Entity, ...] = ()
+
+    @property
+    def found(self) -> bool:
+        return self.entity is not None
+
+    @property
+    def ambiguous(self) -> bool:
+        return self.entity is None and len(self.matches) > 1
+
+    def __iter__(self) -> Iterator[tuple[int, Edge]]:
+        return iter(self.hops)
+
+    def __len__(self) -> int:
+        return len(self.hops)
+
+    def __bool__(self) -> bool:
+        return bool(self.hops)
+
+    @overload
+    def __getitem__(self, index: int) -> tuple[int, Edge]: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[tuple[int, Edge], ...]: ...
+
+    def __getitem__(
+        self, index: int | slice
+    ) -> tuple[int, Edge] | tuple[tuple[int, Edge], ...]:
+        return self.hops[index]
 
 
 @dataclass(frozen=True)

@@ -53,8 +53,8 @@ def _rpc(url, bearer, method, params=None):
     )
 
 
-def _tool(url, bearer, name, **arguments):
-    status, reply, headers = _rpc(url, bearer, "tools/call", {"name": name, "arguments": arguments})
+def _tool(url, bearer, tool_name, /, **arguments):
+    status, reply, headers = _rpc(url, bearer, "tools/call", {"name": tool_name, "arguments": arguments})
     if status != 200:
         return status, headers
     return reply["result"]["content"][0]["text"]
@@ -161,7 +161,11 @@ def test_a_read_only_bot_can_recall_but_not_change_anything(served):
         assert 'scope="memory:write"' in headers["WWW-Authenticate"]
     # It is only offered the tools it may call.
     _, reply, _ = _rpc(served.url, reader, "tools/list")
-    assert {t["name"] for t in reply["result"]["tools"]} == {"recall", "memory_stats"}
+    assert {t["name"] for t in reply["result"]["tools"]} == {
+        "recall", "memory_stats", "entity", "neighbors",
+    }
+    assert "No entity matching" in _tool(served.url, reader, "entity", name="person/nobody")
+    assert "No entity matching" in _tool(served.url, reader, "neighbors", entity="person/nobody")
     _, reply, _ = _rpc(served.url, served.bearer("codex"), "tools/list")
     assert len(reply["result"]["tools"]) == len(mcp.TOOLS)
 
