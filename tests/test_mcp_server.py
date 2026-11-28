@@ -354,5 +354,25 @@ def test_graph_read_tools_entity_neighbors_isolation_and_stats():
         ben_stats, err = _call(ben, "memory_stats")
         assert not err
         assert "Graph: 0 entities, 0 edges, 0 open flags." in ben_stats
+
+        # recall(about=...) distinguishes missing entity, ambiguous entity, and 0 matching memories
+        about_hit, err = _call(ana, "recall", query="shipped", about="J. Doe")
+        assert not err and "Jane Doe shipped v2." in about_hit
+
+        about_miss_ent, err = _call(ana, "recall", query="shipped", about="person/nobody")
+        assert not err and about_miss_ent == "No entity matching 'person/nobody'."
+
+        about_cross_user, err = _call(ben, "recall", query="shipped", about="person/jane-doe")
+        assert not err and about_cross_user == "No entity matching 'person/jane-doe'."
+
+        about_ambig, err = _call(ana, "recall", query="shipped", about="Jane")
+        assert not err and "Multiple entities match 'Jane'" in about_ambig
+
+        about_no_mem, err = _call(ana, "recall", query="shipped", about="person/john-roe")
+        assert not err and about_no_mem == "No memories match."
+
+        # Empty/whitespace or non-string about returns isError=True (never silently unfiltered)
+        assert _call(ana, "recall", query="shipped", about="   ")[1] is True
+        assert _call(ana, "recall", query="shipped", about=123)[1] is True
     finally:
         client.close()

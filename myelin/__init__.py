@@ -19,6 +19,7 @@ from myelin.client import MemoryClient
 from myelin.context import estimate_tokens, excerpt, fit_to_budget, format_context
 from myelin.prompts import build_answer_prompt, parse_used, strip_used
 from myelin.types import (
+    AmbiguousEntityError,
     ApoptosisReport,
     ConsolidationReport,
     Edge,
@@ -29,6 +30,7 @@ from myelin.types import (
     GraphStats,
     Memory,
     Mention,
+    MentionLinkReport,
     NeighborsResult,
     ObservedTurn,
     SearchResult,
@@ -39,6 +41,7 @@ from myelin.types import (
 )
 
 __all__ = [
+    "AmbiguousEntityError",
     "ApoptosisReport",
     "ConsolidationReport",
     "Edge",
@@ -50,6 +53,7 @@ __all__ = [
     "Memory",
     "MemoryClient",
     "Mention",
+    "MentionLinkReport",
     "NeighborsResult",
     "ObservedTurn",
     "SearchResult",

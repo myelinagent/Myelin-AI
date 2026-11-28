@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Any, overload
 
 __all__ = [
+    "AmbiguousEntityError",
     "ApoptosisReport",
     "ConsolidationReport",
     "Edge",
@@ -22,6 +23,7 @@ __all__ = [
     "GraphStats",
     "Memory",
     "Mention",
+    "MentionLinkReport",
     "NeighborsResult",
     "ObservedTurn",
     "SearchResult",
@@ -404,6 +406,26 @@ class NeighborsResult:
         self, index: int | slice
     ) -> tuple[int, Edge] | tuple[tuple[int, Edge], ...]:
         return self.hops[index]
+
+
+class AmbiguousEntityError(ValueError):
+    """Raised when an entity query matches multiple candidate entities."""
+
+    def __init__(self, query: str, matches: tuple[Entity, ...]) -> None:
+        self.query = query
+        self.matches = matches
+        ids = ", ".join(m.id for m in matches)
+        super().__init__(f"ambiguous entity {query!r}; matches: {ids}")
+
+
+@dataclass
+class MentionLinkReport:
+    """Summary returned by ``MemoryClient.link_mentions()``."""
+
+    memories_scanned: int = 0
+    mentions_added: int = 0
+    entities_considered: int = 0
+    watermark_rowid: int | None = None
 
 
 @dataclass(frozen=True)

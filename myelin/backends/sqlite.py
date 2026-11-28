@@ -44,7 +44,7 @@ import threading
 import uuid
 from array import array
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -227,6 +227,13 @@ CREATE TABLE IF NOT EXISTS flags (
 );
 CREATE INDEX IF NOT EXISTS idx_flags_user_open
     ON flags(user_id, resolved_at);
+
+CREATE TABLE IF NOT EXISTS graph_meta (
+    user_id     TEXT NOT NULL,
+    key         TEXT NOT NULL,
+    value       TEXT NOT NULL,
+    PRIMARY KEY (user_id, key)
+);
 """
 
 _VALID_EDGE_ORIGINS = frozenset({"stated", "observed", "inferred"})
@@ -614,6 +621,7 @@ class SqliteBackend:
         query_vector: Sequence[float] | None = None,
         include_quarantined: bool = False,
         include_superseded: bool = False,
+        allowed_ids: Collection[str] | None = None,
     ) -> list[SearchResult]:
         """Rank the user's memories against ``query``.
 
@@ -623,9 +631,18 @@ class SqliteBackend:
         ``as_of``, validity is judged at that moment instead, so a
         replaced fact is found for a time when it still held. The two
         ``include_*`` flags lift those filters.
+
+        When ``allowed_ids`` is given, retrieval restricts candidate scoring
+        to that set of memory ids before shortlisting or vector fusion; when
+        ``allowed_ids`` is None, the search path is unchanged.
         """
         if top_k <= 0:
             return []
+        allowed_set: frozenset[str] | None = None
+        if allowed_ids is not None:
+            allowed_set = frozenset(allowed_ids)
+            if not allowed_set:
+                return []
         if as_of is not None and as_of.tzinfo is None:
             as_of = as_of.replace(tzinfo=UTC)
 
@@ -639,7 +656,9 @@ class SqliteBackend:
             return include_superseded or mem.t_invalid is None or mem.t_invalid > as_of
 
         if query_vector is not None:
-            fused = self._search_hybrid(query, user_id, top_k, query_vector, visible)
+            fused = self._search_hybrid(
+                query, user_id, top_k, query_vector, visible, allowed_ids=allowed_set
+            )
             if fused is not None:
                 return fused
         if self._fts:
@@ -647,11 +666,19 @@ class SqliteBackend:
                 query, user_id, top_k, visible,
                 current_only=as_of is None and not include_superseded,
                 healthy_only=not include_quarantined,
+                allowed_ids=allowed_set,
             )
         q_tokens = _tokens(query)
         if not q_tokens:
             return []
-        rows = [m for m in self._scan_for_user(user_id, as_of=None) if visible(m)]
+        if allowed_set is not None:
+            rows = [
+                m
+                for m in self.get_batch(sorted(allowed_set))
+                if m.user_id == user_id and visible(m)
+            ]
+        else:
+            rows = [m for m in self._scan_for_user(user_id, as_of=None) if visible(m)]
         scored: list[tuple[float, Memory]] = []
         for mem in rows:
             score = self._score(mem, q_tokens)
@@ -735,34 +762,83 @@ class SqliteBackend:
         return {r[0]: array("f", r[1]) for r in rows if len(r[1]) == size}
 
     def _vector_ranking(
-        self, user_id: str, query_vector: Sequence[float], limit: int
+        self,
+        user_id: str,
+        query_vector: Sequence[float],
+        limit: int,
+        *,
+        allowed_ids: frozenset[str] | None = None,
     ) -> list[str]:
         """Memory ids of ``user_id`` by cosine similarity to the query,
         best first. Empty when the user has no vectors of that size."""
         query = array("f", _unit_vector_bytes(query_vector))
-        # data_version moves when another connection commits, so vectors
-        # written by another process are not missed.
-        version = self._conn.execute("PRAGMA data_version").fetchone()[0]
-        cached = self._vector_cache.get(user_id)
-        if cached is None or cached[2] != len(query) or cached[3] != version:
-            rows = self._conn.execute(
-                "SELECT memory_id, vector FROM memory_vectors WHERE user_id = ?",
-                (user_id,),
-            ).fetchall()
-            # Vectors from a different embedding model cannot be compared.
-            rows = [r for r in rows if len(r[1]) == len(query) * query.itemsize]
-            ids = [r[0] for r in rows]
-            try:
-                import numpy as np
-            except ImportError:
-                vectors: Any = [array("f", r[1]) for r in rows]
+        # Fast sparse pre-filter: when allowed_ids is small and the full user
+        # cache is not warm, query only those memory vectors directly.
+        if allowed_ids is not None:
+            if not allowed_ids:
+                return []
+            cached = self._vector_cache.get(user_id)
+            version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+            if (
+                cached is not None
+                and cached[2] == len(query)
+                and cached[3] == version
+            ):
+                all_ids, all_vectors, _, _ = cached
+                indices = [i for i, mid in enumerate(all_ids) if mid in allowed_ids]
+                if not indices:
+                    return []
+                ids = [all_ids[i] for i in indices]
+                if isinstance(all_vectors, list):
+                    vectors: Any = [all_vectors[i] for i in indices]
+                else:
+                    vectors = all_vectors[indices]
             else:
-                vectors = np.frombuffer(
-                    b"".join(r[1] for r in rows), dtype=np.float32
-                ).reshape(len(rows), len(query))
-            cached = (ids, vectors, len(query), version)
-            self._vector_cache[user_id] = cached
-        ids, vectors, _, _ = cached
+                rows: list[tuple[str, bytes]] = []
+                for chunk in _chunks(sorted(allowed_ids)):
+                    rows.extend(
+                        self._conn.execute(
+                            "SELECT memory_id, vector FROM memory_vectors "
+                            f"WHERE user_id = ? AND memory_id IN ({_placeholders(len(chunk))})",
+                            [user_id, *chunk],
+                        ).fetchall()
+                    )
+                rows = [r for r in rows if len(r[1]) == len(query) * query.itemsize]
+                if not rows:
+                    return []
+                ids = [r[0] for r in rows]
+                try:
+                    import numpy as np
+                except ImportError:
+                    vectors = [array("f", r[1]) for r in rows]
+                else:
+                    vectors = np.frombuffer(
+                        b"".join(r[1] for r in rows), dtype=np.float32
+                    ).reshape(len(rows), len(query))
+        else:
+            # data_version moves when another connection commits, so vectors
+            # written by another process are not missed.
+            version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+            cached = self._vector_cache.get(user_id)
+            if cached is None or cached[2] != len(query) or cached[3] != version:
+                rows = self._conn.execute(
+                    "SELECT memory_id, vector FROM memory_vectors WHERE user_id = ?",
+                    (user_id,),
+                ).fetchall()
+                # Vectors from a different embedding model cannot be compared.
+                rows = [r for r in rows if len(r[1]) == len(query) * query.itemsize]
+                ids = [r[0] for r in rows]
+                try:
+                    import numpy as np
+                except ImportError:
+                    vectors = [array("f", r[1]) for r in rows]
+                else:
+                    vectors = np.frombuffer(
+                        b"".join(r[1] for r in rows), dtype=np.float32
+                    ).reshape(len(rows), len(query))
+                cached = (ids, vectors, len(query), version)
+                self._vector_cache[user_id] = cached
+            ids, vectors, _, _ = cached
         if not ids:
             return []
         if isinstance(vectors, list):
@@ -782,12 +858,33 @@ class SqliteBackend:
                 order = np.argsort(-scores, kind="stable").tolist()
         return [ids[i] for i in order[:limit]]
 
-    def _lexical_ranking(self, query: str, user_id: str, limit: int) -> list[str]:
+    def _lexical_ranking(
+        self,
+        query: str,
+        user_id: str,
+        limit: int,
+        *,
+        allowed_ids: frozenset[str] | None = None,
+    ) -> list[str]:
         """Memory ids by lexical relevance, best first."""
         if self._fts:
             match = _fts_query(query)
             if not match:
                 return []
+            if allowed_ids is not None:
+                scored_rows: list[tuple[float, str]] = []
+                for chunk in _chunks(sorted(allowed_ids)):
+                    chunk_rows = self._conn.execute(
+                        "SELECT bm25(memories_fts) AS rank, r.memory_id "
+                        "FROM memories_fts JOIN memories_fts_rows r "
+                        "ON r.fts_rowid = memories_fts.rowid "
+                        "WHERE memories_fts MATCH ? AND user_id = ? "
+                        f"AND r.memory_id IN ({_placeholders(len(chunk))})",
+                        [match, user_id, *chunk],
+                    ).fetchall()
+                    scored_rows.extend((float(r[0]), str(r[1])) for r in chunk_rows)
+                scored_rows.sort(key=lambda item: (item[0], item[1]))
+                return [mid for _, mid in scored_rows[:limit]]
             rows = self._conn.execute(
                 "SELECT r.memory_id FROM memories_fts JOIN memories_fts_rows r "
                 "ON r.fts_rowid = memories_fts.rowid "
@@ -799,10 +896,12 @@ class SqliteBackend:
         q_tokens = _tokens(query)
         if not q_tokens:
             return []
-        scored = [
-            (self._score(m, q_tokens), m.id)
-            for m in self._scan_for_user(user_id, as_of=None)
-        ]
+        pool = (
+            [m for m in self.get_batch(sorted(allowed_ids)) if m.user_id == user_id]
+            if allowed_ids is not None
+            else self._scan_for_user(user_id, as_of=None)
+        )
+        scored = [(self._score(m, q_tokens), m.id) for m in pool]
         return [i for s, i in sorted(scored, key=lambda p: (-p[0], p[1])) if s > 0][:limit]
 
     def _search_hybrid(
@@ -812,15 +911,21 @@ class SqliteBackend:
         top_k: int,
         query_vector: Sequence[float],
         visible: Callable[[Memory], bool],
+        *,
+        allowed_ids: frozenset[str] | None = None,
     ) -> list[SearchResult] | None:
         """Fuse the lexical and vector rankings. Returns None when the
         user has no comparable vectors, so the caller searches lexically."""
         depth = max(_FUSION_DEPTH, top_k)
         with self._lock:
-            by_vector = self._vector_ranking(user_id, query_vector, depth)
+            by_vector = self._vector_ranking(
+                user_id, query_vector, depth, allowed_ids=allowed_ids
+            )
             if not by_vector:
                 return None
-            by_words = self._lexical_ranking(query, user_id, depth)
+            by_words = self._lexical_ranking(
+                query, user_id, depth, allowed_ids=allowed_ids
+            )
             fused = _fuse(by_words, by_vector, _LEXICAL_WEIGHT, _VECTOR_WEIGHT, _RRF_K)
             ordered = sorted(fused, key=lambda i: (-fused[i], i))
             if _HEAD_SIZE > 0 and ordered:
@@ -852,6 +957,7 @@ class SqliteBackend:
         *,
         current_only: bool,
         healthy_only: bool,
+        allowed_ids: frozenset[str] | None = None,
     ) -> list[SearchResult]:
         """BM25-ranked search over the full-text index.
 
@@ -863,6 +969,38 @@ class SqliteBackend:
         match = _fts_query(query)
         if not match:
             return []
+        if allowed_ids is not None:
+            with self._lock:
+                ranked_rows: list[tuple[float, str]] = []
+                for chunk in _chunks(sorted(allowed_ids)):
+                    sql = (
+                        "SELECT bm25(memories_fts) AS rank, r.memory_id "
+                        "FROM memories_fts "
+                        "JOIN memories_fts_rows r ON r.fts_rowid = memories_fts.rowid "
+                        "JOIN memories m ON m.id = r.memory_id "
+                        "WHERE memories_fts MATCH ? AND memories_fts.user_id = ? "
+                        f"AND r.memory_id IN ({_placeholders(len(chunk))})"
+                    )
+                    if healthy_only:
+                        sql += " AND m.health_state = 'healthy'"
+                    if current_only:
+                        sql += " AND m.t_invalid IS NULL"
+                    rows = self._conn.execute(sql, [match, user_id, *chunk]).fetchall()
+                    ranked_rows.extend((float(r[0]), str(r[1])) for r in rows)
+                ranked_rows.sort(key=lambda item: (item[0], item[1]))
+                if current_only and healthy_only:
+                    ranked_rows = ranked_rows[:top_k]
+                memories = {m.id: m for m in self.get_batch([mid for _, mid in ranked_rows])}
+            results: list[SearchResult] = []
+            for rank, memory_id in ranked_rows:
+                memory = memories.get(memory_id)
+                if memory is None or not visible(memory):
+                    continue
+                results.append(SearchResult(memory=memory, score=-rank))
+                if len(results) >= top_k:
+                    break
+            return results
+
         def run(shortlist: int | None) -> list[Any]:
             # With a shortlist, the best matches are picked inside the
             # index before any memory row is read; without one, every
@@ -899,7 +1037,7 @@ class SqliteBackend:
                 # Filters removed too many of the shortlist; do it in full.
                 ranked = run(None)
             memories = {m.id: m for m in self.get_batch([r[0] for r in ranked])}
-        results: list[SearchResult] = []
+        results = []
         for memory_id, rank in ranked:
             memory = memories.get(memory_id)
             if memory is None or not visible(memory):
@@ -967,6 +1105,20 @@ class SqliteBackend:
             existing.metadata = new_meta
             return existing
 
+    def _clamp_mention_watermark(self, cur: sqlite3.Cursor) -> None:
+        """Clamp persisted mention-scan rowid watermarks after deleting from memories.
+
+        SQLite reuses the highest rowid when the tail row is deleted from a table
+        without AUTOINCREMENT; clamping to COALESCE(MAX(rowid), 0) guarantees the
+        next inserted memory is never skipped by incremental link_mentions().
+        """
+        cur.execute(
+            "UPDATE graph_meta "
+            "SET value = CAST(MIN(CAST(value AS INTEGER), "
+            "    COALESCE((SELECT MAX(rowid) FROM memories), 0)) AS TEXT) "
+            "WHERE key = 'mention_scan_rowid'"
+        )
+
     def delete(self, memory_id: str) -> bool:
         # Hard delete — for caller-initiated removal. Apoptosis uses
         # `transition_state(... new_state='tombstoned')` which preserves
@@ -975,7 +1127,10 @@ class SqliteBackend:
         with self._lock:
             cur = self._conn.cursor()
             cur.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
-            deleted = cur.rowcount
+            deleted_live = cur.rowcount
+            deleted = deleted_live
+            if deleted_live > 0:
+                self._clamp_mention_watermark(cur)
             self._unindex(cur, memory_id)
             self._drop_vector(cur, memory_id)
             cur.execute("DELETE FROM tombstones WHERE id = ?", (memory_id,))
@@ -1071,6 +1226,7 @@ class SqliteBackend:
                      cite_correct, cite_incorrect, last_cited),
                 )
                 cur.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+                self._clamp_mention_watermark(cur)
                 self._unindex(cur, memory_id)
                 self._drop_vector(cur, memory_id)
                 self._conn.commit()
@@ -1251,6 +1407,7 @@ class SqliteBackend:
             cur.execute("DELETE FROM edges")
             cur.execute("DELETE FROM mentions")
             cur.execute("DELETE FROM flags")
+            cur.execute("DELETE FROM graph_meta")
             self._conn.commit()
 
     def clear(self) -> None:
@@ -1985,6 +2142,53 @@ class SqliteBackend:
             return self._rows_to_memories(
                 [dict(zip(cols, r, strict=True)) for r in rows]
             )
+
+    def get_graph_meta(self, user_id: str, key: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM graph_meta WHERE user_id = ? AND key = ?",
+                (user_id, key),
+            ).fetchone()
+        return str(row[0]) if row is not None else None
+
+    def set_graph_meta(self, user_id: str, key: str, value: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO graph_meta (user_id, key, value) VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value",
+                (user_id, key, value),
+            )
+            self._conn.commit()
+
+    def memories_for_mention_scan(
+        self,
+        user_id: str,
+        *,
+        after_rowid: int | None = None,
+        since: datetime | None = None,
+    ) -> list[tuple[int, Memory]]:
+        """Return ``(rowid, Memory)`` pairs for live memories eligible for mention linking."""
+        sql = (
+            "SELECT m.rowid AS _scan_rowid, m.* FROM memories m "
+            "WHERE m.user_id = ? AND m.health_state != 'tombstoned'"
+        )
+        params: list[Any] = [user_id]
+        if after_rowid is not None:
+            sql += " AND m.rowid > ?"
+            params.append(int(after_rowid))
+        if since is not None:
+            since_iso = _require_datetime(since, "since").isoformat()
+            sql += " AND m.t_valid >= ?"
+            params.append(since_iso)
+        sql += " ORDER BY m.rowid ASC"
+        with self._lock:
+            cur = self._conn.cursor()
+            rows = cur.execute(sql, params).fetchall()
+            cols = [d[0] for d in cur.description]
+            row_dicts = [dict(zip(cols, r, strict=True)) for r in rows]
+            rowids = [int(d.pop("_scan_rowid")) for d in row_dicts]
+            memories = self._rows_to_memories(row_dicts)
+        return list(zip(rowids, memories, strict=True))
 
     def add_flag(
         self,

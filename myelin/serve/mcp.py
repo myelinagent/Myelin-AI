@@ -93,6 +93,10 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "integer", "minimum": 100,
                     "description": "Most tokens of memory to return; default 2000.",
                 },
+                "about": {
+                    "type": "string",
+                    "description": "Optional entity id, name, or alias to restrict recall to memories mentioning that entity.",
+                },
             },
             "required": ["query"],
         },
@@ -252,8 +256,35 @@ class MemoryServer:
         query = str(args.get("query") or "").strip()
         if not query:
             raise ToolError("query is empty")
-        budget = max(100, int(args.get("token_budget", 2000)))
-        hits = self.client.recall(query, token_budget=budget, user_id=self.user_id)
+        budget_raw = args.get("token_budget")
+        if budget_raw is None:
+            budget = 2000
+        elif isinstance(budget_raw, bool) or not isinstance(budget_raw, int):
+            raise ToolError("token_budget must be an integer")
+        else:
+            budget = max(100, budget_raw)
+        raw_about = args.get("about")
+        if raw_about is None:
+            about = None
+        elif not isinstance(raw_about, str) or not raw_about.strip():
+            raise ToolError("about must be a non-empty string")
+        else:
+            about = raw_about.strip()
+        if about is not None:
+            try:
+                resolved = self.client.entity(about, user_id=self.user_id)
+            except NotImplementedError as exc:
+                raise ToolError(str(exc)) from exc
+            if resolved is None:
+                return f"No entity matching {about!r}."
+            if resolved.ambiguous:
+                return _format_disambiguation(about, resolved.matches)
+            assert resolved.entity is not None
+            hits = self.client.recall(
+                query, token_budget=budget, user_id=self.user_id, about=resolved.entity.id
+            )
+        else:
+            hits = self.client.recall(query, token_budget=budget, user_id=self.user_id)
         if not hits:
             return "No memories match."
         # Random, so an id from before a restart can never match a new recall.
