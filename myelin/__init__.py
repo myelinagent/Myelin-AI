@@ -32,6 +32,8 @@ from myelin.types import (
     SearchResult,
     SearchTelemetry,
     SessionHandle,
+    SyncReport,
+    SyncWarning,
 )
 
 __all__ = [
@@ -49,6 +51,8 @@ __all__ = [
     "SearchResult",
     "SearchTelemetry",
     "SessionHandle",
+    "SyncReport",
+    "SyncWarning",
     "build_answer_prompt",
     "estimate_tokens",
     "excerpt",

@@ -29,6 +29,7 @@ import logging
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from myelin._internal.cite_ranking import pool_size, rerank_by_cites
@@ -48,7 +49,7 @@ from myelin._internal.salience import (
     score_turn_heuristic,
 )
 from myelin._internal.session import SessionRegistry, _new_turn_id
-from myelin.backend import Backend
+from myelin.backend import Backend, GraphBackend
 from myelin.backends.sqlite import SqliteBackend
 from myelin.context import fit_to_budget, with_excerpts
 from myelin.types import (
@@ -60,6 +61,7 @@ from myelin.types import (
     SearchResult,
     SearchTelemetry,
     SessionHandle,
+    SyncReport,
 )
 
 logger = logging.getLogger(__name__)
@@ -1668,6 +1670,40 @@ class MemoryClient:
             "n_cite_incorrect": self._n_cite_incorrect,
             "n_abstain_events": self._n_abstain_events,
         }
+
+    # ---- knowledge-graph operations -----------------------------
+
+    def _require_graph_backend(self) -> GraphBackend:
+        if not isinstance(self._backend, GraphBackend):
+            raise NotImplementedError(
+                f"backend {type(self._backend).__name__} does not implement GraphBackend"
+            )
+        return self._backend
+
+    def sync_pages(
+        self,
+        repo_path: str | Path,
+        *,
+        user_id: str | None = None,
+        ontology_path: str | Path | None = None,
+        strict: bool = False,
+    ) -> SyncReport:
+        """Sync OKF Markdown entity pages in ``repo_path`` into the graph tables.
+
+        Requires the optional ``graph`` extra (``pip install "myelin-ai[graph]"``).
+        """
+        from myelin.graph.sync import sync_pages as _sync_pages
+
+        graph_backend = self._require_graph_backend()
+        uid = user_id or self._user_id
+        return _sync_pages(
+            graph_backend,
+            repo_path,
+            user_id=uid,
+            ontology_path=ontology_path,
+            strict=strict,
+            now=self._now(),
+        )
 
     # ---- diagnostic helpers (not part of the 7) ----------------
 
