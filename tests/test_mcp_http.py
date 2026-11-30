@@ -99,7 +99,7 @@ def test_initialize_lists_tools_and_notifications_are_accepted(served):
         token=ANA,
     )
     assert status == 200 and [r["id"] for r in reply] == [2, 3]
-    assert len(reply[1]["result"]["tools"]) == 7
+    assert len(reply[1]["result"]["tools"]) == 8
 
 
 def test_each_token_sees_only_its_own_memories(served):

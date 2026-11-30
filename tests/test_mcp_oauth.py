@@ -67,6 +67,9 @@ class Served:
             "codex": mcp_oauth.add_bot(self.bots_file, "codex", "ana"),
             "claude-code": mcp_oauth.add_bot(self.bots_file, "claude-code", "ana"),
             "reader": mcp_oauth.add_bot(self.bots_file, "reader", "ana", read_only=True),
+            "flagger": mcp_oauth.add_bot(
+                self.bots_file, "flagger", "ana", read_only=True, can_flag=True
+            ),
             "bens-bot": mcp_oauth.add_bot(self.bots_file, "bens-bot", "ben"),
         }
         self.client = MemoryClient(user_id="shared", cite_learning=True)
@@ -101,12 +104,16 @@ def test_a_bot_signs_in_and_its_memories_carry_its_name(served):
     assert status == 200
     assert reply["token_type"] == "Bearer"
     assert reply["expires_in"] == 3600
-    assert reply["scope"] == "memory:read memory:write"
+    assert reply["scope"] == "memory:flag memory:read memory:write"
     assert headers["Cache-Control"] == "no-store"
 
     assert "Remembered" in _tool(
         served.url, reply["access_token"], "remember", content="The deploy runs at noon on Fridays"
     )
+    assert "Flagged missing knowledge" in _tool(
+        served.url, reply["access_token"], "flag", note="Need rollback steps"
+    )
+    assert [f.source for f in served.client.flags(user_id="ana")] == ["codex"]
     # Another bot of the same person recalls it, and sees who stored it.
     found = _tool(served.url, served.bearer("claude-code"), "recall", query="when is the deploy")
     assert "noon on Fridays" in found
@@ -159,6 +166,10 @@ def test_a_read_only_bot_can_recall_but_not_change_anything(served):
         assert status == 403
         assert 'error="insufficient_scope"' in headers["WWW-Authenticate"]
         assert 'scope="memory:write"' in headers["WWW-Authenticate"]
+    status, headers = _tool(served.url, reader, "flag", note="gap")
+    assert status == 403
+    assert 'error="insufficient_scope"' in headers["WWW-Authenticate"]
+    assert 'scope="memory:flag"' in headers["WWW-Authenticate"]
     # It is only offered the tools it may call.
     _, reply, _ = _rpc(served.url, reader, "tools/list")
     assert {t["name"] for t in reply["result"]["tools"]} == {
@@ -172,18 +183,56 @@ def test_a_read_only_bot_can_recall_but_not_change_anything(served):
     # It cannot ask for more than it was given.
     status, reply, _ = _token(served.url, "reader", served.proofs["reader"], scope="memory:write")
     assert (status, reply["error"]) == (400, "invalid_scope")
+    status, reply, _ = _token(served.url, "reader", served.proofs["reader"], scope="memory:flag")
+    assert (status, reply["error"]) == (400, "invalid_scope")
     # Asking for everything gets it only what it is allowed, and says so.
     status, reply, _ = _token(
-        served.url, "reader", served.proofs["reader"], scope="memory:read memory:write"
+        served.url,
+        "reader",
+        served.proofs["reader"],
+        scope="memory:read memory:write memory:flag",
     )
     assert (status, reply["scope"]) == (200, "memory:read")
     assert _tool(served.url, reply["access_token"], "remember", content="x")[0] == 403
+    assert _tool(served.url, reply["access_token"], "flag", note="x")[0] == 403
+
+
+def test_a_read_only_bot_with_can_flag_can_flag_without_write_access(served):
+    _tool(served.url, served.bearer("codex"), "remember", content="The office is on Baker Lane")
+    status, token_reply, _ = _token(served.url, "flagger", served.proofs["flagger"])
+    assert status == 200
+    assert token_reply["scope"] == "memory:flag memory:read"
+    flagger = token_reply["access_token"]
+
+    _, list_reply, _ = _rpc(served.url, flagger, "tools/list")
+    assert {t["name"] for t in list_reply["result"]["tools"]} == {
+        "recall", "memory_stats", "entity", "neighbors", "flag",
+    }
+    assert "Baker Lane" in _tool(served.url, flagger, "recall", query="where is the office")
+    assert "No entity matching" in _tool(served.url, flagger, "entity", name="person/nobody")
+    assert "No entity matching" in _tool(served.url, flagger, "neighbors", entity="person/nobody")
+    assert "Flagged missing knowledge" in _tool(served.url, flagger, "flag", note="Missing floor number")
+    assert "1 open flags." in _tool(served.url, flagger, "memory_stats")
+    assert [(f.source, f.note) for f in served.client.flags(user_id="ana")] == [
+        ("flagger", "Missing floor number"),
+    ]
+
+    for name, arguments in [
+        ("remember", {"content": "x"}), ("forget", {"memory_id": "x"}), ("mark_used", {}),
+    ]:
+        status, headers = _tool(served.url, flagger, name, **arguments)
+        assert status == 403
+        assert 'error="insufficient_scope"' in headers["WWW-Authenticate"]
+        assert 'scope="memory:write"' in headers["WWW-Authenticate"]
+
+    status, reply, _ = _token(served.url, "flagger", served.proofs["flagger"], scope="memory:write")
+    assert (status, reply["error"]) == (400, "invalid_scope")
 
 
 def test_a_bot_can_ask_for_less_than_it_is_allowed(served):
     narrow = served.bearer("codex", scope="memory:read")
-    status, _ = _tool(served.url, narrow, "remember", content="x")
-    assert status == 403
+    assert _tool(served.url, narrow, "remember", content="x")[0] == 403
+    assert _tool(served.url, narrow, "flag", note="x")[0] == 403
 
 
 def test_a_401_says_where_to_get_a_token(served):
@@ -198,6 +247,7 @@ def test_a_401_says_where_to_get_a_token(served):
     assert status == 200
     assert resource["resource"] == served.url + "/mcp"
     assert resource["authorization_servers"] == [served.url]
+    assert set(resource["scopes_supported"]) == {"memory:read", "memory:write", "memory:flag"}
     assert _send(link + "/mcp", method="GET")[1] == resource
 
     status, issuer, _ = _send(served.url + "/.well-known/oauth-authorization-server", method="GET")
@@ -205,6 +255,7 @@ def test_a_401_says_where_to_get_a_token(served):
     assert issuer["issuer"] == served.url
     assert issuer["token_endpoint"] == served.url + "/oauth/token"
     assert issuer["grant_types_supported"] == ["client_credentials"]
+    assert set(issuer["scopes_supported"]) == {"memory:read", "memory:write", "memory:flag"}
     # Published because clients insist on it, but nobody can sign in there.
     status, reply, _ = _send(issuer["authorization_endpoint"], method="GET")
     assert (status, reply["error"]) == (400, "unsupported_response_type")
@@ -313,9 +364,27 @@ def test_the_bots_file_holds_no_usable_secret_and_is_private(tmp_path):
     proof = mcp_oauth.add_bot(str(bots_file), "codex", "ana")
     text = bots_file.read_text()
     assert proof not in text
-    assert json.loads(text)["codex"]["scopes"] == ["memory:read", "memory:write"]
+    assert json.loads(text)["codex"]["scopes"] == ["memory:read", "memory:write", "memory:flag"]
     if os.name == "posix":
         assert bots_file.stat().st_mode & 0o077 == 0
+
+
+def test_legacy_bots_file_without_flag_scope_still_loads(tmp_path):
+    bots_file = tmp_path / "bots.json"
+    bots_file.write_text(
+        json.dumps(
+            {
+                "legacy": {
+                    "user": "ana",
+                    "secret_sha256": mcp_oauth._hash("legacy-secret"),
+                    "scopes": ["memory:read", "memory:write"],
+                }
+            }
+        )
+    )
+    loaded = mcp_oauth.Bots(str(bots_file)).get("legacy")
+    assert loaded is not None
+    assert loaded.scopes == frozenset({"memory:read", "memory:write"})
 
 
 @pytest.mark.parametrize(
@@ -355,4 +424,18 @@ def test_add_bot_from_the_command_line(tmp_path, capsys):
         ["--add-bot", "reader", "--bots-file", bots_file, "--user-id", "ana", "--read-only"]
     ) == 0
     assert mcp_oauth.Bots(bots_file).get("reader").scopes == {"memory:read"}
+    assert mcp.main(
+        [
+            "--add-bot",
+            "brief-bot",
+            "--bots-file",
+            bots_file,
+            "--user-id",
+            "ana",
+            "--read-only",
+            "--can-flag",
+        ]
+    ) == 0
+    assert "read only, can flag" in capsys.readouterr().out
+    assert mcp_oauth.Bots(bots_file).get("brief-bot").scopes == {"memory:read", "memory:flag"}
     assert mcp.main(["--add-bot", "Not Valid", "--bots-file", bots_file]) == 2

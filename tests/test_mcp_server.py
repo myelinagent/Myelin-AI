@@ -52,7 +52,7 @@ def test_tools_are_listed_with_schemas(server):
     tools = _request(server, "tools/list")["result"]["tools"]
     assert [t["name"] for t in tools] == [
         "remember", "recall", "mark_used", "forget", "memory_stats",
-        "entity", "neighbors",
+        "entity", "neighbors", "flag",
     ]
     for tool in tools:
         assert tool["description"]
@@ -374,5 +374,106 @@ def test_graph_read_tools_entity_neighbors_isolation_and_stats():
         # Empty/whitespace or non-string about returns isError=True (never silently unfiltered)
         assert _call(ana, "recall", query="shipped", about="   ")[1] is True
         assert _call(ana, "recall", query="shipped", about=123)[1] is True
+    finally:
+        client.close()
+
+
+def test_graph_flag_tool_targets_isolation_source_and_stats():
+    from datetime import UTC, datetime
+    from myelin import Edge, Entity
+    from myelin.backends.sqlite import SqliteBackend
+
+    client = MemoryClient(user_id="shared", cite_learning=True)
+    try:
+        backend = client._backend
+        assert isinstance(backend, SqliteBackend)
+        t0 = datetime(2026, 7, 1, tzinfo=UTC)
+        backend.upsert_entity(
+            Entity(
+                id="person/jane-doe",
+                user_id="ana",
+                type="person",
+                name="Jane Doe",
+                t_valid=t0,
+                aliases=("J. Doe", "Jane"),
+            )
+        )
+        backend.upsert_entity(
+            Entity(
+                id="person/jane-roe",
+                user_id="ana",
+                type="person",
+                name="Jane Roe",
+                t_valid=t0,
+                aliases=("Jane",),
+            )
+        )
+        backend.upsert_edge(
+            Edge(
+                id="edge-mgr-1",
+                user_id="ana",
+                src_id="person/jane-doe",
+                predicate="reports_to",
+                dst_id="person/jane-roe",
+                origin="stated",
+                t_valid=t0,
+                recorded_at=t0,
+            )
+        )
+        mem = client.add("Jane Doe runs platform deploys.", user_id="ana")
+
+        ana = mcp.MemoryServer(client, user_id="ana", source="brief-bot")
+        ana_announced = mcp.MemoryServer(client, user_id="ana")
+        _request(ana_announced, "initialize", {"clientInfo": {"name": "Claude Code", "version": "1.0"}})
+        ben = mcp.MemoryServer(client, user_id="ben", source="bens-agent")
+
+        # Flag without target -> missing
+        res, err = _call(ana, "flag", note="Need onboarding date for Jane Doe")
+        assert not err and res == "Flagged missing knowledge (flag id 1)."
+
+        # Flag by entity id, unique alias, edge id, memory id
+        res_ent, err = _call(ana, "flag", note="Check role", target="person/jane-doe")
+        assert not err and res_ent == "Flagged entity person/jane-doe (flag id 2)."
+
+        res_alias, err = _call(ana_announced, "flag", note="Check email", target="J. Doe")
+        assert not err and res_alias == "Flagged entity person/jane-doe (flag id 3)."
+
+        res_edge, err = _call(ana, "flag", note="Manager changed", target="edge-mgr-1")
+        assert not err and res_edge == "Flagged edge edge-mgr-1 (flag id 4)."
+
+        res_mem, err = _call(ana, "flag", note="Outdated note", target=mem.id)
+        assert not err and res_mem == f"Flagged memory {mem.id} (flag id 5)."
+
+        # Verify source attribution and memory_stats open_flags count
+        ana_flags = client.flags(user_id="ana")
+        assert len(ana_flags) == 5
+        assert ana_flags[0].target_kind == "missing" and ana_flags[0].source == "brief-bot"
+        assert ana_flags[2].source == "claude-code"
+
+        stats, err = _call(ana, "memory_stats")
+        assert not err and "5 open flags." in stats
+
+        # Ambiguous alias, unknown/cross-user target, and bad args return isError=True
+        amb_text, amb_err = _call(ana, "flag", note="Unclear", target="Jane")
+        assert amb_err is True
+        assert "Multiple entities match" in amb_text
+        assert "person/jane-doe" in amb_text and "person/jane-roe" in amb_text
+
+        cross_text, cross_err = _call(ben, "flag", note="Probe", target="person/jane-doe")
+        miss_text, miss_err = _call(ben, "flag", note="Probe", target="person/missing")
+        assert cross_err is True and miss_err is True
+        assert "no entity, edge, or memory matching" in cross_text
+        assert "no entity, edge, or memory matching" in miss_text
+
+        assert _call(ana, "flag", note="   ")[1] is True
+        assert _call(ana, "flag", note=123)[1] is True
+        assert _call(ana, "flag", note="Valid", target="   ")[1] is True
+        assert _call(ana, "flag", note="Valid", target=123)[1] is True
+
+        # Cross-user resolve_flag is refused; resolving decrements open_flags in memory_stats
+        assert client.resolve_flag(ana_flags[0].id, resolution="nope", user_id="ben") is False
+        assert client.resolve_flag(ana_flags[0].id, resolution="added onboarding date", user_id="ana") is True
+        stats_after, err = _call(ana, "memory_stats")
+        assert not err and "4 open flags." in stats_after
     finally:
         client.close()
