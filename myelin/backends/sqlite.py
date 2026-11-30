@@ -1670,9 +1670,14 @@ class SqliteBackend:
         )
 
     def get_entity(
-        self, entity_id: str, *, user_id: str, as_of: datetime | None = None
+        self,
+        entity_id: str,
+        *,
+        user_id: str,
+        as_of: datetime | None = None,
+        include_closed: bool = False,
     ) -> Entity | None:
-        t_clause, t_params = _temporal_sql("", as_of, include_closed=False)
+        t_clause, t_params = _temporal_sql("", as_of, include_closed=include_closed)
         sql = "SELECT * FROM entities WHERE user_id = ? AND id = ?"
         params: list[Any] = [user_id, entity_id]
         if t_clause:

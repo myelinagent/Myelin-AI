@@ -234,6 +234,10 @@ def test_a_bot_can_ask_for_less_than_it_is_allowed(served):
     assert _tool(served.url, narrow, "remember", content="x")[0] == 403
     assert _tool(served.url, narrow, "flag", note="x")[0] == 403
 
+    read_and_flag = served.bearer("codex", scope="memory:read memory:flag")
+    assert "Flagged missing knowledge" in _tool(served.url, read_and_flag, "flag", note="narrow flag")
+    assert _tool(served.url, read_and_flag, "remember", content="x")[0] == 403
+
 
 def test_a_401_says_where_to_get_a_token(served):
     status, _, headers = _rpc(served.url, "not-a-token", "tools/list")
@@ -438,4 +442,7 @@ def test_add_bot_from_the_command_line(tmp_path, capsys):
     ) == 0
     assert "read only, can flag" in capsys.readouterr().out
     assert mcp_oauth.Bots(bots_file).get("brief-bot").scopes == {"memory:read", "memory:flag"}
+    with pytest.raises(SystemExit) as exc_info:
+        mcp.main(["--add-bot", "foo", "--bots-file", bots_file, "--can-flag"])
+    assert exc_info.value.code == 2
     assert mcp.main(["--add-bot", "Not Valid", "--bots-file", bots_file]) == 2

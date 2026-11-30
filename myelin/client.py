@@ -1895,6 +1895,30 @@ class MemoryClient:
             rescan=rescan,
         )
 
+    def _get_entity_including_closed(
+        self,
+        graph_backend: GraphBackend,
+        entity_id: str,
+        *,
+        user_id: str,
+    ) -> Entity | None:
+        """Exact-ID entity lookup that also finds retired/closed entities."""
+        try:
+            return graph_backend.get_entity(
+                entity_id, user_id=user_id, include_closed=True  # type: ignore[call-arg]
+            )
+        except TypeError:
+            return next(
+                (
+                    ent
+                    for ent in graph_backend.list_entities(
+                        user_id=user_id, include_closed=True
+                    )
+                    if ent.id == entity_id
+                ),
+                None,
+            )
+
     def _resolve_flag_target(
         self,
         graph_backend: GraphBackend,
@@ -1926,6 +1950,11 @@ class MemoryClient:
         if target_kind == "entity":
             matches = self._resolve_entity(raw_target, user_id=user_id)
             if not matches:
+                closed = self._get_entity_including_closed(
+                    graph_backend, raw_target, user_id=user_id
+                )
+                if closed is not None:
+                    return ("entity", closed.id)
                 raise ValueError(f"no entity matching {raw_target!r}")
             if len(matches) > 1:
                 raise AmbiguousEntityError(raw_target, tuple(matches))
@@ -1955,6 +1984,11 @@ class MemoryClient:
             raise AmbiguousEntityError(raw_target, tuple(matches))
         if len(matches) == 1:
             return ("entity", matches[0].id)
+        closed = self._get_entity_including_closed(
+            graph_backend, raw_target, user_id=user_id
+        )
+        if closed is not None:
+            return ("entity", closed.id)
         raise ValueError(f"no entity, edge, or memory matching {raw_target!r}")
 
     def flag(

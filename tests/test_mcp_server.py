@@ -477,3 +477,13 @@ def test_graph_flag_tool_targets_isolation_source_and_stats():
         assert not err and "4 open flags." in stats_after
     finally:
         client.close()
+
+
+def test_graph_flag_tool_returns_error_on_non_graph_backend():
+    from tests.test_flags import _NonGraphBackend
+
+    client = MemoryClient(backend=_NonGraphBackend(), user_id="u1")  # type: ignore[arg-type]
+    server = mcp.MemoryServer(client)
+    text, err = _call(server, "flag", note="Missing entity")
+    assert err is True
+    assert "GraphBackend" in text

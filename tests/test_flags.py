@@ -170,6 +170,11 @@ def test_flag_validation_and_ambiguity_errors():
             client.flag("bad source", source=99)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="target"):
             client.flag("blank target", target="   ")
+        with pytest.raises(ValueError, match="target"):
+            client.flag("non-string target", target=123)  # type: ignore[arg-type]
+
+        blank_source = client.flag("blank source", source="   ")
+        assert blank_source.source is None
 
         # target_kind validation & mismatches
         with pytest.raises(ValueError, match="target_kind"):
@@ -205,8 +210,12 @@ def test_flag_validation_and_ambiguity_errors():
             client.resolve_flag(-1, resolution="done")
         with pytest.raises(ValueError, match="flag_id"):
             client.resolve_flag(True, resolution="done")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="flag_id"):
+            client.resolve_flag("1", resolution="done")  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="resolution"):
             client.resolve_flag(created.id, resolution="   ")
+        with pytest.raises(ValueError, match="resolution"):
+            client.resolve_flag(created.id, resolution=123)  # type: ignore[arg-type]
     finally:
         client.close()
 
@@ -275,3 +284,41 @@ def test_flag_methods_require_graph_backend():
         client.flags()
     with pytest.raises(NotImplementedError, match="GraphBackend"):
         client.resolve_flag(1, resolution="fixed")
+
+
+def test_flag_retired_entity_by_exact_id_only_and_user_isolated():
+    client = MemoryClient(user_id="ana")
+    try:
+        backend = client._backend
+        assert isinstance(backend, SqliteBackend)
+        backend.upsert_entity(
+            Entity(
+                id="person/former-lead",
+                user_id="ana",
+                type="person",
+                name="Former Lead",
+                t_valid=_dt(1),
+                aliases=("Former",),
+            )
+        )
+        assert backend.close_entity("person/former-lead", user_id="ana", t_invalid=_dt(5)) is True
+
+        # Exact ID works for both target_kind=None and target_kind="entity"
+        f_auto = client.flag("Retired by mistake", target="person/former-lead")
+        assert (f_auto.target_kind, f_auto.target_id) == ("entity", "person/former-lead")
+        f_exp = client.flag("Re-check date", target="person/former-lead", target_kind="entity")
+        assert (f_exp.target_kind, f_exp.target_id) == ("entity", "person/former-lead")
+
+        # Aliases of retired entities stay inactive and do not match
+        with pytest.raises(ValueError, match="no entity, edge, or memory"):
+            client.flag("By alias", target="Former")
+        with pytest.raises(ValueError, match="no entity"):
+            client.flag("By alias", target="Former", target_kind="entity")
+
+        # Cross-user closed entity stays isolated
+        with pytest.raises(ValueError, match="no entity, edge, or memory"):
+            client.flag("Cross-user", target="person/former-lead", user_id="ben")
+        with pytest.raises(ValueError, match="no entity"):
+            client.flag("Cross-user", target="person/former-lead", target_kind="entity", user_id="ben")
+    finally:
+        client.close()

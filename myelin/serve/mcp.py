@@ -679,6 +679,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if not args.bots_file:
             parser.error("--add-bot needs --bots-file")
+        if args.can_flag and not args.read_only:
+            parser.error("--can-flag requires --read-only")
         try:
             issued = mcp_oauth.add_bot(
                 args.bots_file,
@@ -695,7 +697,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.read_only:
             may = "read only"
         else:
-            may = "read and write"
+            may = "read, write and flag"
         print(
             f"Bot {args.add_bot} added for user {args.user_id} ({may}).\n"
             f"  client id:     {args.add_bot}\n"
