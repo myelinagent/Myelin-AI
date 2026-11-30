@@ -60,6 +60,7 @@ from myelin.types import (
     Entity,
     EntityResult,
     Event,
+    Flag,
     GraphStats,
     Memory,
     MentionLinkReport,
@@ -1892,6 +1893,171 @@ class MemoryClient:
             since=since_dt,
             entity_ids=entity_ids,
             rescan=rescan,
+        )
+
+    def _get_entity_including_closed(
+        self,
+        graph_backend: GraphBackend,
+        entity_id: str,
+        *,
+        user_id: str,
+    ) -> Entity | None:
+        """Exact-ID entity lookup that also finds retired/closed entities."""
+        try:
+            return graph_backend.get_entity(
+                entity_id, user_id=user_id, include_closed=True  # type: ignore[call-arg]
+            )
+        except TypeError:
+            return next(
+                (
+                    ent
+                    for ent in graph_backend.list_entities(
+                        user_id=user_id, include_closed=True
+                    )
+                    if ent.id == entity_id
+                ),
+                None,
+            )
+
+    def _resolve_flag_target(
+        self,
+        graph_backend: GraphBackend,
+        *,
+        target: str | None,
+        target_kind: str | None,
+        user_id: str,
+    ) -> tuple[str, str | None]:
+        """Resolve and validate ``(target_kind, target_id)`` for ``flag()``."""
+        if target_kind is not None and (
+            not isinstance(target_kind, str)
+            or target_kind not in {"entity", "edge", "memory", "missing"}
+        ):
+            raise ValueError(
+                f"invalid target_kind {target_kind!r}; "
+                "expected one of ['edge', 'entity', 'memory', 'missing']"
+            )
+        if target is None:
+            if target_kind is None or target_kind == "missing":
+                return ("missing", None)
+            raise ValueError(f"target is required when target_kind is {target_kind!r}")
+
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError("target must be a non-empty string")
+        raw_target = target.strip()
+
+        if target_kind == "missing":
+            raise ValueError("target must be None when target_kind is 'missing'")
+        if target_kind == "entity":
+            matches = self._resolve_entity(raw_target, user_id=user_id)
+            if not matches:
+                closed = self._get_entity_including_closed(
+                    graph_backend, raw_target, user_id=user_id
+                )
+                if closed is not None:
+                    return ("entity", closed.id)
+                raise ValueError(f"no entity matching {raw_target!r}")
+            if len(matches) > 1:
+                raise AmbiguousEntityError(raw_target, tuple(matches))
+            return ("entity", matches[0].id)
+        if target_kind == "edge":
+            edge = graph_backend.get_edge(raw_target, user_id=user_id)
+            if edge is None:
+                raise ValueError(f"no edge matching {raw_target!r}")
+            return ("edge", edge.id)
+        if target_kind == "memory":
+            mem = self._backend.get(raw_target)
+            if mem is None or mem.user_id != user_id:
+                raise ValueError(f"no memory matching {raw_target!r}")
+            return ("memory", mem.id)
+
+        ent = graph_backend.get_entity(raw_target, user_id=user_id)
+        if ent is not None:
+            return ("entity", ent.id)
+        edge = graph_backend.get_edge(raw_target, user_id=user_id)
+        if edge is not None:
+            return ("edge", edge.id)
+        mem = self._backend.get(raw_target)
+        if mem is not None and mem.user_id == user_id:
+            return ("memory", mem.id)
+        matches = self._resolve_entity(raw_target, user_id=user_id)
+        if len(matches) > 1:
+            raise AmbiguousEntityError(raw_target, tuple(matches))
+        if len(matches) == 1:
+            return ("entity", matches[0].id)
+        closed = self._get_entity_including_closed(
+            graph_backend, raw_target, user_id=user_id
+        )
+        if closed is not None:
+            return ("entity", closed.id)
+        raise ValueError(f"no entity, edge, or memory matching {raw_target!r}")
+
+    def flag(
+        self,
+        note: str,
+        *,
+        target: str | None = None,
+        target_kind: str | None = None,
+        source: str | None = None,
+        user_id: str | None = None,
+    ) -> Flag:
+        """Create an audit or curation flag on a graph element or missing knowledge."""
+        graph_backend = self._require_graph_backend()
+        uid = user_id or self._user_id
+        if not isinstance(note, str) or not note.strip():
+            raise ValueError("flag note must be a non-empty string")
+        clean_note = note.strip()
+        if source is None:
+            clean_source: str | None = None
+        elif not isinstance(source, str):
+            raise ValueError("flag source must be a string or None")
+        else:
+            clean_source = source.strip() or None
+
+        resolved_kind, resolved_target_id = self._resolve_flag_target(
+            graph_backend,
+            target=target,
+            target_kind=target_kind,
+            user_id=uid,
+        )
+        return graph_backend.add_flag(
+            user_id=uid,
+            target_kind=resolved_kind,
+            target_id=resolved_target_id,
+            note=clean_note,
+            source=clean_source,
+            created_at=self._now(),
+        )
+
+    def flags(
+        self,
+        *,
+        include_resolved: bool = False,
+        user_id: str | None = None,
+    ) -> list[Flag]:
+        """List open (or all) curation flags for ``user_id``."""
+        graph_backend = self._require_graph_backend()
+        uid = user_id or self._user_id
+        return graph_backend.list_flags(user_id=uid, include_resolved=include_resolved)
+
+    def resolve_flag(
+        self,
+        flag_id: int,
+        *,
+        resolution: str,
+        user_id: str | None = None,
+    ) -> bool:
+        """Resolve an open curation flag owned by ``user_id``."""
+        graph_backend = self._require_graph_backend()
+        if isinstance(flag_id, bool) or not isinstance(flag_id, int) or flag_id <= 0:
+            raise ValueError("flag_id must be a positive integer")
+        if not isinstance(resolution, str) or not resolution.strip():
+            raise ValueError("resolution must be a non-empty string")
+        uid = user_id or self._user_id
+        return graph_backend.resolve_flag(
+            flag_id,
+            user_id=uid,
+            resolution=resolution.strip(),
+            resolved_at=self._now(),
         )
 
     def graph_stats(self, *, user_id: str | None = None) -> GraphStats:
