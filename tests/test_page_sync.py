@@ -1074,3 +1074,90 @@ generated: 2026-01-01
         assert elapsed < 2.0, f"600-page sync took {elapsed:.3f}s (>= 2.0s)"
     finally:
         scale_client.close()
+
+
+def test_backfilled_entity_t_valid_uses_earliest_incident_link_before_generated(tmp_path):
+    """Backfilled pages with later `generated` dates resolve at historical `as_of` via incident edges."""
+    repo = tmp_path / "backfill-repo"
+    _init_git_repo(repo)
+    _write(repo / "ontology.yaml", ONTOLOGY_V01)
+    _write(
+        repo / "person" / "alice.md",
+        """\
+---
+type: person
+title: Alice
+x-id: person/alice
+x-links:
+  - {rel: uses, to: tool/gamma, since: 2026-11-04, origin: observed}
+  - {rel: owns, to: project/delta, since: 2026-11-20, origin: observed}
+generated: 2026-12-01
+---
+# Alice
+""",
+    )
+    _write(
+        repo / "tool" / "gamma.md",
+        """\
+---
+type: tool
+title: Gamma Tool
+x-id: tool/gamma
+generated: 2026-12-01
+---
+# Gamma Tool
+""",
+    )
+    _write(
+        repo / "project" / "delta.md",
+        """\
+---
+type: project
+title: Project Delta
+x-id: project/delta
+generated: 2026-12-01
+---
+# Project Delta
+""",
+    )
+    _write(
+        repo / "decision" / "2026-11-15-adopt-gamma.md",
+        """\
+---
+type: decision
+title: Adopt Gamma
+x-id: decision/2026-11-15-adopt-gamma
+x-decided-at: 2026-11-15
+generated: 2026-12-01
+---
+# Adopt Gamma
+""",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "Backfilled pages", date_iso="2026-12-01T12:00:00+00:00")
+
+    client = MemoryClient(db_path=str(tmp_path / "backfill.db"), user_id="u1")
+    try:
+        rep = client.sync_pages(repo, strict=True)
+        assert rep.entities_synced == 4
+
+        # Both outgoing (Alice) and incoming-only (Gamma) entities resolve at 2026-11-10.
+        alice_10 = client.entity("person/alice", as_of="2026-11-10")
+        assert alice_10 is not None and alice_10.entity is not None
+        assert "uses" in alice_10.links and "owns" not in alice_10.links
+
+        gamma_10 = client.entity("tool/gamma", as_of="2026-11-10")
+        assert gamma_10 is not None and gamma_10.entity is not None
+
+        # 2026-11-20 edge (project/delta) is hidden at 2026-11-10 and visible at 2026-11-25.
+        nb_10 = client.neighbors("person/alice", depth=1, as_of="2026-11-10")
+        assert {edge.dst_id for _, edge in nb_10.hops} == {"tool/gamma"}
+        nb_25 = client.neighbors("person/alice", depth=1, as_of="2026-11-25")
+        assert {edge.dst_id for _, edge in nb_25.hops} == {"tool/gamma", "project/delta"}
+
+        # Explicit x-decided-at overrides generated and keeps decision hidden before its date.
+        assert client.entity("decision/2026-11-15-adopt-gamma", as_of="2026-11-10") is None
+        dec_15 = client.entity("decision/2026-11-15-adopt-gamma", as_of="2026-11-15")
+        assert dec_15 is not None and dec_15.entity is not None
+    finally:
+        client.close()

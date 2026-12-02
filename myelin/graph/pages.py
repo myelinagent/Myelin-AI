@@ -166,6 +166,7 @@ class ParsedPage:
     aliases: tuple[str, ...] = ()
     status: str = "active"
     t_valid_raw: Any = None
+    generated_raw: Any = None
     until_raw: Any = None
     attrs: dict[str, Any] = field(default_factory=dict)
     links: tuple[ParsedLink, ...] = ()
@@ -213,10 +214,11 @@ def parse_page(path: Path, *, root: Path) -> ParsedPage | None:
     status = str(data.get("x-status") or "active").strip().lower() or "active"
 
     t_valid_raw = None
-    for key in ("t_valid", "since", "x-since", "x-decided-at", "x-start", "generated"):
+    for key in ("t_valid", "since", "x-since", "x-decided-at", "x-start"):
         if data.get(key) is not None:
             t_valid_raw = data[key]
             break
+    generated_raw = data.get("generated")
 
     until_raw = None
     until_keys = (
@@ -292,6 +294,7 @@ def parse_page(path: Path, *, root: Path) -> ParsedPage | None:
         aliases=aliases,
         status=status,
         t_valid_raw=t_valid_raw,
+        generated_raw=generated_raw,
         until_raw=until_raw,
         attrs=attrs,
         links=tuple(parsed_links),

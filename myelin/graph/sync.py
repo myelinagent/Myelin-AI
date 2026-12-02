@@ -265,7 +265,23 @@ def sync_pages(
         known_entity_types[page.entity_id] = page.entity_type
 
     # 6. Build and validate entities + edges per page
-    pending_entities: list[Entity] = []
+    def _parse_page_ts(raw_val: Any, *, label: str, page_obj: ParsedPage) -> datetime | None:
+        if raw_val is None:
+            return None
+        try:
+            return parse_utc_timestamp(raw_val, end_of_day=False)
+        except ValueError as exc:
+            _warn(
+                "invalid_timestamp",
+                f"{page_obj.rel_path}: invalid {label} {raw_val!r}: {exc}",
+                path=page_obj.rel_path,
+                entity_id=page_obj.entity_id,
+            )
+            return None
+
+    pending_records: list[
+        tuple[ParsedPage, datetime | None, datetime | None, datetime | None, datetime | None]
+    ] = []
     pending_edges_by_src: dict[str, list[Edge]] = {}
 
     for page in pages:
@@ -281,29 +297,15 @@ def sync_pages(
         page_git_ts = file_commit_ts.get(page.rel_path) or head_ts
         page_recorded_at = page_git_ts or sync_now
 
-        page_explicit_t_valid: datetime | None = None
-        if page.t_valid_raw is not None:
-            try:
-                page_explicit_t_valid = parse_utc_timestamp(page.t_valid_raw, end_of_day=False)
-            except ValueError as exc:
-                _warn(
-                    "invalid_timestamp",
-                    f"{page.rel_path}: invalid page timestamp {page.t_valid_raw!r}: {exc}",
-                    path=page.rel_path,
-                    entity_id=page.entity_id,
-                )
-
-        page_explicit_until: datetime | None = None
-        if page.until_raw is not None:
-            try:
-                page_explicit_until = parse_utc_timestamp(page.until_raw, end_of_day=False)
-            except ValueError as exc:
-                _warn(
-                    "invalid_timestamp",
-                    f"{page.rel_path}: invalid page until timestamp {page.until_raw!r}: {exc}",
-                    path=page.rel_path,
-                    entity_id=page.entity_id,
-                )
+        page_explicit_t_valid = _parse_page_ts(
+            page.t_valid_raw, label="page timestamp", page_obj=page
+        )
+        page_generated_ts = _parse_page_ts(
+            page.generated_raw, label="page generated timestamp", page_obj=page
+        )
+        page_explicit_until = _parse_page_ts(
+            page.until_raw, label="page until timestamp", page_obj=page
+        )
 
         is_retired = page.status == "retired"
         entity_t_invalid: datetime | None = None
@@ -420,6 +422,8 @@ def sync_pages(
                     link_t_valid = parse_utc_timestamp(to_ev.anchor_datetime)
             if link_t_valid is None and page_explicit_t_valid is not None:
                 link_t_valid = page_explicit_t_valid
+            if link_t_valid is None and page_generated_ts is not None:
+                link_t_valid = page_generated_ts
             if link_t_valid is None and page_git_ts is not None:
                 link_t_valid = page_git_ts
             if link_t_valid is None:
@@ -534,21 +538,49 @@ def sync_pages(
                 )
         final_edges = list(final_edges_by_id.values())
 
-        # Entity t_valid fallback chain:
-        # 1. page front matter -> 2. earliest link t_valid -> 3. git commit ts -> 4. sync_now
-        entity_t_valid = page_explicit_t_valid
-        if entity_t_valid is None and resolved_links:
-            entity_t_valid = min(rl.t_valid for rl in resolved_links)
-        if entity_t_valid is None and page_git_ts is not None:
-            entity_t_valid = page_git_ts
-        if entity_t_valid is None:
-            entity_t_valid = sync_now
-            _warn(
-                "missing_entity_t_valid_fallback",
-                f"{page.rel_path}: entity {page.entity_id!r} has no page date, links, or Git timestamp; using sync time.",
-                path=page.rel_path,
-                entity_id=page.entity_id,
-            )
+        pending_records.append(
+            (page, page_explicit_t_valid, page_generated_ts, page_git_ts, entity_t_invalid)
+        )
+        pending_edges_by_src[page.entity_id] = final_edges
+
+    # Resolve entity t_valid across both outgoing and incoming edges so backfilled
+    # pages with a later `generated` date remain queryable at historical `as_of` dates.
+    earliest_incident: dict[str, datetime] = {}
+    for edge_list in pending_edges_by_src.values():
+        for edge in edge_list:
+            for endpoint in (edge.src_id, edge.dst_id):
+                prev = earliest_incident.get(endpoint)
+                if prev is None or edge.t_valid < prev:
+                    earliest_incident[endpoint] = edge.t_valid
+
+    pending_entities: list[Entity] = []
+    for (
+        page,
+        page_explicit_t_valid,
+        page_generated_ts,
+        page_git_ts,
+        entity_t_invalid,
+    ) in pending_records:
+        if page_explicit_t_valid is not None:
+            entity_t_valid = page_explicit_t_valid
+        else:
+            candidates = [
+                ts
+                for ts in (earliest_incident.get(page.entity_id), page_generated_ts)
+                if ts is not None
+            ]
+            if candidates:
+                entity_t_valid = min(candidates)
+            elif page_git_ts is not None:
+                entity_t_valid = page_git_ts
+            else:
+                entity_t_valid = sync_now
+                _warn(
+                    "missing_entity_t_valid_fallback",
+                    f"{page.rel_path}: entity {page.entity_id!r} has no page date, links, or Git timestamp; using sync time.",
+                    path=page.rel_path,
+                    entity_id=page.entity_id,
+                )
 
         pending_entities.append(
             Entity(
@@ -565,7 +597,6 @@ def sync_pages(
                 t_invalid=entity_t_invalid,
             )
         )
-        pending_edges_by_src[page.entity_id] = final_edges
 
     if strict and report.warnings:
         summary_lines = "; ".join(f"[{w.code}] {w.message}" for w in report.warnings)
