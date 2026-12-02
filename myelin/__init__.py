@@ -19,26 +19,48 @@ from myelin.client import MemoryClient
 from myelin.context import estimate_tokens, excerpt, fit_to_budget, format_context
 from myelin.prompts import build_answer_prompt, parse_used, strip_used
 from myelin.types import (
+    AmbiguousEntityError,
     ApoptosisReport,
     ConsolidationReport,
+    Edge,
+    Entity,
+    EntityResult,
     Event,
+    Flag,
+    GraphStats,
     Memory,
+    Mention,
+    MentionLinkReport,
+    NeighborsResult,
     ObservedTurn,
     SearchResult,
     SearchTelemetry,
     SessionHandle,
+    SyncReport,
+    SyncWarning,
 )
 
 __all__ = [
+    "AmbiguousEntityError",
     "ApoptosisReport",
     "ConsolidationReport",
+    "Edge",
+    "Entity",
+    "EntityResult",
     "Event",
+    "Flag",
+    "GraphStats",
     "Memory",
     "MemoryClient",
+    "Mention",
+    "MentionLinkReport",
+    "NeighborsResult",
     "ObservedTurn",
     "SearchResult",
     "SearchTelemetry",
     "SessionHandle",
+    "SyncReport",
+    "SyncWarning",
     "build_answer_prompt",
     "estimate_tokens",
     "excerpt",
@@ -48,4 +70,4 @@ __all__ = [
     "strip_used",
 ]
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"

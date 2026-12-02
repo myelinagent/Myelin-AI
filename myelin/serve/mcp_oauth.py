@@ -9,7 +9,7 @@ stores, and whether it may write.
 
 Bots live in a JSON file. It never holds a usable secret, only the
 SHA-256 of one, under the key ``secret_sha256``, next to the bot's
-``user`` and its ``scopes`` (``memory:read``, ``memory:write``).
+``user`` and its ``scopes`` (``memory:read``, ``memory:write``, ``memory:flag``).
 
 ``myelin-mcp --add-bot codex --bots-file bots.json`` writes an entry and
 prints the secret once. The file is re-read when it changes, so removing
@@ -45,9 +45,11 @@ from urllib.parse import parse_qs, unquote_plus
 
 READ = "memory:read"
 WRITE = "memory:write"
-ALL_SCOPES = (READ, WRITE)
+FLAG = "memory:flag"
+ALL_SCOPES = (READ, WRITE, FLAG)
 # What each tool needs. A tool not listed here needs WRITE.
-READ_TOOLS = frozenset({"recall", "memory_stats"})
+READ_TOOLS = frozenset({"recall", "memory_stats", "entity", "neighbors"})
+FLAG_TOOLS = frozenset({"flag"})
 
 TOKEN_PATH = "/oauth/token"
 AUTHORIZE_PATH = "/oauth/authorize"  # published, but always refuses: see below
@@ -82,7 +84,11 @@ class Access:
 
 
 def scope_for(tool: str) -> str:
-    return READ if tool in READ_TOOLS else WRITE
+    if tool in READ_TOOLS:
+        return READ
+    if tool in FLAG_TOOLS:
+        return FLAG
+    return WRITE
 
 
 def _hash(value: str) -> str:
@@ -286,7 +292,14 @@ def server_metadata(base_url: str) -> dict[str, Any]:
     }
 
 
-def add_bot(path: str, name: str, user: str, *, read_only: bool = False) -> str:
+def add_bot(
+    path: str,
+    name: str,
+    user: str,
+    *,
+    read_only: bool = False,
+    can_flag: bool = False,
+) -> str:
     """Add or replace a bot in the file; returns its new secret."""
     _check_name(name)
     file = Path(path).expanduser()
@@ -298,10 +311,14 @@ def add_bot(path: str, name: str, user: str, *, read_only: bool = False) -> str:
             raise BotsFileError(f"cannot read bots file {file}: {exc}") from exc
         parse_bots(loaded)  # refuse to build on a broken file
     fresh = secrets.token_urlsafe(32)
+    if read_only:
+        scopes = [READ, FLAG] if can_flag else [READ]
+    else:
+        scopes = list(ALL_SCOPES)
     loaded[name] = {
         "user": user,
         DIGEST_KEY: _hash(fresh),
-        "scopes": [READ] if read_only else list(ALL_SCOPES),
+        "scopes": scopes,
     }
     file.parent.mkdir(parents=True, exist_ok=True)
     # Write beside the file and swap, so a running server never reads half of it.

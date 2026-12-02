@@ -6,19 +6,31 @@ boundary so callers never see vendored cortex internals.
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, overload
 
 __all__ = [
+    "AmbiguousEntityError",
     "ApoptosisReport",
     "ConsolidationReport",
+    "Edge",
+    "Entity",
+    "EntityResult",
     "Event",
+    "Flag",
+    "GraphStats",
     "Memory",
+    "Mention",
+    "MentionLinkReport",
+    "NeighborsResult",
     "ObservedTurn",
     "SearchResult",
     "SearchTelemetry",
     "SessionHandle",
+    "SyncReport",
+    "SyncWarning",
 ]
 
 
@@ -258,3 +270,183 @@ class SearchTelemetry:
         if denom == 0:
             return 0.0
         return self.n_calls_with_working_hit / denom
+
+
+# ---------------------------------------------------------------------
+# Knowledge-graph substrate types
+# ---------------------------------------------------------------------
+
+
+@dataclass
+class Entity:
+    """Canonical node in the user's knowledge graph."""
+
+    id: str
+    user_id: str
+    type: str
+    name: str
+    t_valid: datetime
+    summary: str = ""
+    page_path: str = ""
+    page_commit: str | None = None
+    attrs: dict[str, Any] = field(default_factory=dict)
+    aliases: tuple[str, ...] = ()
+    t_invalid: datetime | None = None
+
+
+@dataclass
+class Edge:
+    """Bi-temporal directed relationship between two entities."""
+
+    id: str
+    user_id: str
+    src_id: str
+    predicate: str
+    dst_id: str
+    origin: str
+    t_valid: datetime
+    recorded_at: datetime
+    attrs: dict[str, Any] = field(default_factory=dict)
+    confidence: float = 0.5
+    event_id: str | None = None
+    page_commit: str | None = None
+    t_invalid: datetime | None = None
+
+
+@dataclass
+class Mention:
+    """Provenance link between a Memory and a mentioned Entity."""
+
+    memory_id: str
+    entity_id: str
+    user_id: str
+    method: str
+
+
+@dataclass
+class Flag:
+    """Audit or curation flag on a graph element or missing fact."""
+
+    id: int
+    user_id: str
+    target_kind: str
+    note: str
+    created_at: datetime
+    target_id: str | None = None
+    source: str | None = None
+    resolved_at: datetime | None = None
+    resolution: str | None = None
+
+
+@dataclass(frozen=True)
+class GraphStats:
+    """Summary counts of a user's knowledge-graph substrate."""
+
+    entities: int = 0
+    edges: int = 0
+    mentions: int = 0
+    open_flags: int = 0
+
+
+@dataclass(frozen=True)
+class EntityResult:
+    """Result of ``MemoryClient.entity()``.
+
+    When ``ambiguous`` is True, ``entity`` is None and ``matches`` lists the
+    candidate entities for disambiguation.
+    """
+
+    entity: Entity | None
+    links: dict[str, tuple[Edge, ...]] = field(default_factory=dict)
+    mention_count: int = 0
+    matches: tuple[Entity, ...] = ()
+
+    @property
+    def ambiguous(self) -> bool:
+        return self.entity is None and len(self.matches) > 1
+
+
+@dataclass(frozen=True)
+class NeighborsResult:
+    """Result of ``MemoryClient.neighbors()``.
+
+    Iterable over ``(depth, Edge)`` hops; also exposes ``entity``, ``matches``,
+    ``found``, and ``ambiguous`` so callers can distinguish missing entities
+    from ambiguous aliases without exception handling.
+    """
+
+    entity: Entity | None
+    hops: tuple[tuple[int, Edge], ...] = ()
+    matches: tuple[Entity, ...] = ()
+
+    @property
+    def found(self) -> bool:
+        return self.entity is not None
+
+    @property
+    def ambiguous(self) -> bool:
+        return self.entity is None and len(self.matches) > 1
+
+    def __iter__(self) -> Iterator[tuple[int, Edge]]:
+        return iter(self.hops)
+
+    def __len__(self) -> int:
+        return len(self.hops)
+
+    def __bool__(self) -> bool:
+        return bool(self.hops)
+
+    @overload
+    def __getitem__(self, index: int) -> tuple[int, Edge]: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[tuple[int, Edge], ...]: ...
+
+    def __getitem__(
+        self, index: int | slice
+    ) -> tuple[int, Edge] | tuple[tuple[int, Edge], ...]:
+        return self.hops[index]
+
+
+class AmbiguousEntityError(ValueError):
+    """Raised when an entity query matches multiple candidate entities."""
+
+    def __init__(self, query: str, matches: tuple[Entity, ...]) -> None:
+        self.query = query
+        self.matches = matches
+        ids = ", ".join(m.id for m in matches)
+        super().__init__(f"ambiguous entity {query!r}; matches: {ids}")
+
+
+@dataclass
+class MentionLinkReport:
+    """Summary returned by ``MemoryClient.link_mentions()``."""
+
+    memories_scanned: int = 0
+    mentions_added: int = 0
+    entities_considered: int = 0
+    watermark_rowid: int | None = None
+
+
+@dataclass(frozen=True)
+class SyncWarning:
+    """Structured non-fatal warning produced during ``sync_pages()``."""
+
+    code: str
+    message: str
+    path: str | None = None
+    entity_id: str | None = None
+
+
+@dataclass
+class SyncReport:
+    """Summary returned by ``MemoryClient.sync_pages()``."""
+
+    pages_scanned: int = 0
+    entities_synced: int = 0
+    entities_retired: int = 0
+    edges_synced: int = 0
+    edges_closed: int = 0
+    edges_pruned: int = 0
+    commit: str | None = None
+    warnings: list[SyncWarning] = field(default_factory=list)

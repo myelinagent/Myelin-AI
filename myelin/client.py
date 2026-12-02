@@ -27,8 +27,9 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping
-from datetime import UTC, datetime, timedelta
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from myelin._internal.cite_ranking import pool_size, rerank_by_cites
@@ -48,18 +49,27 @@ from myelin._internal.salience import (
     score_turn_heuristic,
 )
 from myelin._internal.session import SessionRegistry, _new_turn_id
-from myelin.backend import Backend
+from myelin.backend import Backend, GraphBackend
 from myelin.backends.sqlite import SqliteBackend
 from myelin.context import fit_to_budget, with_excerpts
 from myelin.types import (
+    AmbiguousEntityError,
     ApoptosisReport,
     ConsolidationReport,
+    Edge,
+    Entity,
+    EntityResult,
     Event,
+    Flag,
+    GraphStats,
     Memory,
+    MentionLinkReport,
+    NeighborsResult,
     ObservedTurn,
     SearchResult,
     SearchTelemetry,
     SessionHandle,
+    SyncReport,
 )
 
 logger = logging.getLogger(__name__)
@@ -676,6 +686,7 @@ class MemoryClient:
         modes: tuple[str, ...] = ("long_term",),
         include_quarantined: bool = False,
         include_superseded: bool = False,
+        about: str | None = None,
     ) -> list[SearchResult]:
         """Semantic-ish lexical search over the substrate.
 
@@ -733,12 +744,33 @@ class MemoryClient:
         if as_of is not None and as_of.tzinfo is None:
             as_of = as_of.replace(tzinfo=UTC)
 
+        allowed_ids: frozenset[str] | None = None
+        if about is not None:
+            about_clean = about.strip()
+            if not about_clean:
+                raise ValueError("about must be a non-empty string")
+            graph_backend = self._require_graph_backend()
+            matches = self._resolve_entity(about_clean, user_id=scope, as_of=as_of)
+            if not matches:
+                return []
+            if len(matches) > 1:
+                raise AmbiguousEntityError(about_clean, tuple(matches))
+            allowed_ids = frozenset(
+                graph_backend.mentions_for_entity(
+                    matches[0].id, user_id=scope, live_only=True
+                )
+            )
+            if not allowed_ids:
+                return []
+
         # Embed the query once, for the long-term tier's vector channel.
         long_term_extra: dict[str, Any] = {}
         if include_quarantined:
             long_term_extra["include_quarantined"] = True
         if include_superseded:
             long_term_extra["include_superseded"] = True
+        if allowed_ids is not None:
+            long_term_extra["allowed_ids"] = allowed_ids
         if "long_term" in effective_modes and self._vectors_enabled():
             query_vector = self._embed(query)
             if query_vector is not None:
@@ -783,6 +815,8 @@ class MemoryClient:
 
             new_hits_this_tier = 0
             for hit in tier_hits:
+                if allowed_ids is not None and hit.memory.id not in allowed_ids:
+                    continue
                 if hit.memory.id in seen_ids:
                     continue
                 seen_ids.add(hit.memory.id)
@@ -830,6 +864,7 @@ class MemoryClient:
         modes: tuple[str, ...] = ("long_term",),
         include_quarantined: bool = False,
         include_superseded: bool = False,
+        about: str | None = None,
     ) -> list[SearchResult]:
         """Search, keeping as many top results as fit in ``token_budget``.
 
@@ -869,6 +904,7 @@ class MemoryClient:
             modes=modes,
             include_quarantined=include_quarantined,
             include_superseded=include_superseded,
+            about=about,
         )
         if max_result_tokens is not None:
             hits = with_excerpts(
@@ -1669,6 +1705,367 @@ class MemoryClient:
             "n_abstain_events": self._n_abstain_events,
         }
 
+    # ---- knowledge-graph operations -----------------------------
+
+    def _require_graph_backend(self) -> GraphBackend:
+        if not isinstance(self._backend, GraphBackend):
+            raise NotImplementedError(
+                f"backend {type(self._backend).__name__} does not implement GraphBackend"
+            )
+        return self._backend
+
+    def sync_pages(
+        self,
+        repo_path: str | Path,
+        *,
+        user_id: str | None = None,
+        ontology_path: str | Path | None = None,
+        strict: bool = False,
+    ) -> SyncReport:
+        """Sync OKF Markdown entity pages in ``repo_path`` into the graph tables.
+
+        Requires the optional ``graph`` extra (``pip install "myelin-ai[graph]"``).
+        """
+        from myelin.graph.sync import sync_pages as _sync_pages
+
+        graph_backend = self._require_graph_backend()
+        uid = user_id or self._user_id
+        return _sync_pages(
+            graph_backend,
+            repo_path,
+            user_id=uid,
+            ontology_path=ontology_path,
+            strict=strict,
+            now=self._now(),
+        )
+
+    def _resolve_entity(
+        self,
+        name: str,
+        *,
+        user_id: str,
+        as_of: datetime | None = None,
+    ) -> list[Entity]:
+        """Resolve an entity query by exact id, exact name, or normalized alias."""
+        graph_backend = self._require_graph_backend()
+        raw = name.strip()
+        if not raw:
+            return []
+        exact = graph_backend.get_entity(raw, user_id=user_id, as_of=as_of)
+        if exact is not None:
+            return [exact]
+        matches = graph_backend.find_entities(raw, user_id=user_id, as_of=as_of)
+        if len(matches) > 1:
+            exact_name = [m for m in matches if m.name.strip().lower() == raw.lower()]
+            if exact_name:
+                return exact_name
+        return matches
+
+    def entity(
+        self,
+        name: str,
+        *,
+        user_id: str | None = None,
+        as_of: datetime | date | str | None = None,
+    ) -> EntityResult | None:
+        """Look up an entity by id, name, or alias with links and live mention count.
+
+        Returns ``None`` when no entity matches for ``user_id``.
+        When multiple entities match an ambiguous name/alias, returns an
+        :class:`EntityResult` with ``ambiguous=True`` and ``matches`` populated.
+        """
+        graph_backend = self._require_graph_backend()
+        uid = user_id or self._user_id
+        as_of_dt = _normalize_as_of(as_of)
+        matches = self._resolve_entity(name, user_id=uid, as_of=as_of_dt)
+        if not matches:
+            return None
+        if len(matches) > 1:
+            return EntityResult(entity=None, matches=tuple(matches))
+
+        resolved = matches[0]
+        edges = graph_backend.list_edges(
+            user_id=uid,
+            entity_id=resolved.id,
+            direction="both",
+            as_of=as_of_dt,
+            include_closed=False,
+        )
+        grouped: dict[str, list[Edge]] = {}
+        for edge in edges:
+            grouped.setdefault(edge.predicate, []).append(edge)
+        links = {pred: tuple(grouped[pred]) for pred in sorted(grouped)}
+        mention_ids = graph_backend.mentions_for_entity(
+            resolved.id, user_id=uid, live_only=True
+        )
+        return EntityResult(
+            entity=resolved,
+            links=links,
+            mention_count=len(mention_ids),
+            matches=(resolved,),
+        )
+
+    def neighbors(
+        self,
+        entity: str,
+        *,
+        predicate: str | None = None,
+        direction: str = "both",
+        depth: int = 1,
+        as_of: datetime | date | str | None = None,
+        limit: int = 100,
+        user_id: str | None = None,
+    ) -> NeighborsResult:
+        """Traverse 1- or 2-hop graph relationships around ``entity``.
+
+        Validates ``direction`` in ``{"out", "in", "both"}`` and ``depth`` in
+        ``{1, 2}``. Enforces ``as_of`` at every hop and strict ``user_id``
+        isolation.
+        """
+        graph_backend = self._require_graph_backend()
+        if direction not in {"out", "in", "both"}:
+            raise ValueError(
+                f"invalid direction {direction!r}; expected one of ['both', 'in', 'out']"
+            )
+        if isinstance(depth, bool) or not isinstance(depth, int) or depth not in (1, 2):
+            raise ValueError(f"invalid depth {depth!r}; expected 1 or 2")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ValueError(f"invalid limit {limit!r}; expected non-negative integer")
+
+        uid = user_id or self._user_id
+        as_of_dt = _normalize_as_of(as_of)
+        matches = self._resolve_entity(entity, user_id=uid, as_of=as_of_dt)
+        if not matches:
+            return NeighborsResult(entity=None)
+        if len(matches) > 1:
+            return NeighborsResult(entity=None, matches=tuple(matches))
+
+        resolved = matches[0]
+        hops = graph_backend.neighbors(
+            resolved.id,
+            user_id=uid,
+            predicate=predicate,
+            direction=direction,
+            depth=depth,
+            as_of=as_of_dt,
+            limit=limit,
+        )
+        return NeighborsResult(
+            entity=resolved,
+            hops=tuple(hops),
+            matches=(resolved,),
+        )
+
+    def link_mentions(
+        self,
+        *,
+        user_id: str | None = None,
+        since: datetime | date | str | None = None,
+        entity_ids: Sequence[str] | None = None,
+        rescan: bool = False,
+    ) -> MentionLinkReport:
+        """Zero-LLM alias pass linking live memories to unambiguous entities."""
+        from myelin.graph.mentions import link_mentions as _link_mentions
+
+        graph_backend = self._require_graph_backend()
+        uid = user_id or self._user_id
+        since_dt: datetime | None = None
+        if since is not None:
+            if isinstance(since, datetime):
+                since_dt = since.replace(tzinfo=UTC) if since.tzinfo is None else since.astimezone(UTC)
+            elif isinstance(since, date):
+                since_dt = datetime(since.year, since.month, since.day, 0, 0, 0, tzinfo=UTC)
+            elif isinstance(since, str):
+                text = since.strip()
+                if not text:
+                    raise ValueError("since string is empty")
+                if len(text) == 10 and text[4] == "-" and text[7] == "-":
+                    d = date.fromisoformat(text)
+                    since_dt = datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=UTC)
+                else:
+                    parsed = datetime.fromisoformat(text)
+                    since_dt = parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+            else:
+                raise ValueError(f"unsupported since value {since!r}")
+        return _link_mentions(
+            graph_backend,
+            user_id=uid,
+            since=since_dt,
+            entity_ids=entity_ids,
+            rescan=rescan,
+        )
+
+    def _get_entity_including_closed(
+        self,
+        graph_backend: GraphBackend,
+        entity_id: str,
+        *,
+        user_id: str,
+    ) -> Entity | None:
+        """Exact-ID entity lookup that also finds retired/closed entities."""
+        try:
+            return graph_backend.get_entity(
+                entity_id, user_id=user_id, include_closed=True  # type: ignore[call-arg]
+            )
+        except TypeError:
+            return next(
+                (
+                    ent
+                    for ent in graph_backend.list_entities(
+                        user_id=user_id, include_closed=True
+                    )
+                    if ent.id == entity_id
+                ),
+                None,
+            )
+
+    def _resolve_flag_target(
+        self,
+        graph_backend: GraphBackend,
+        *,
+        target: str | None,
+        target_kind: str | None,
+        user_id: str,
+    ) -> tuple[str, str | None]:
+        """Resolve and validate ``(target_kind, target_id)`` for ``flag()``."""
+        if target_kind is not None and (
+            not isinstance(target_kind, str)
+            or target_kind not in {"entity", "edge", "memory", "missing"}
+        ):
+            raise ValueError(
+                f"invalid target_kind {target_kind!r}; "
+                "expected one of ['edge', 'entity', 'memory', 'missing']"
+            )
+        if target is None:
+            if target_kind is None or target_kind == "missing":
+                return ("missing", None)
+            raise ValueError(f"target is required when target_kind is {target_kind!r}")
+
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError("target must be a non-empty string")
+        raw_target = target.strip()
+
+        if target_kind == "missing":
+            raise ValueError("target must be None when target_kind is 'missing'")
+        if target_kind == "entity":
+            matches = self._resolve_entity(raw_target, user_id=user_id)
+            if not matches:
+                closed = self._get_entity_including_closed(
+                    graph_backend, raw_target, user_id=user_id
+                )
+                if closed is not None:
+                    return ("entity", closed.id)
+                raise ValueError(f"no entity matching {raw_target!r}")
+            if len(matches) > 1:
+                raise AmbiguousEntityError(raw_target, tuple(matches))
+            return ("entity", matches[0].id)
+        if target_kind == "edge":
+            edge = graph_backend.get_edge(raw_target, user_id=user_id)
+            if edge is None:
+                raise ValueError(f"no edge matching {raw_target!r}")
+            return ("edge", edge.id)
+        if target_kind == "memory":
+            mem = self._backend.get(raw_target)
+            if mem is None or mem.user_id != user_id:
+                raise ValueError(f"no memory matching {raw_target!r}")
+            return ("memory", mem.id)
+
+        ent = graph_backend.get_entity(raw_target, user_id=user_id)
+        if ent is not None:
+            return ("entity", ent.id)
+        edge = graph_backend.get_edge(raw_target, user_id=user_id)
+        if edge is not None:
+            return ("edge", edge.id)
+        mem = self._backend.get(raw_target)
+        if mem is not None and mem.user_id == user_id:
+            return ("memory", mem.id)
+        matches = self._resolve_entity(raw_target, user_id=user_id)
+        if len(matches) > 1:
+            raise AmbiguousEntityError(raw_target, tuple(matches))
+        if len(matches) == 1:
+            return ("entity", matches[0].id)
+        closed = self._get_entity_including_closed(
+            graph_backend, raw_target, user_id=user_id
+        )
+        if closed is not None:
+            return ("entity", closed.id)
+        raise ValueError(f"no entity, edge, or memory matching {raw_target!r}")
+
+    def flag(
+        self,
+        note: str,
+        *,
+        target: str | None = None,
+        target_kind: str | None = None,
+        source: str | None = None,
+        user_id: str | None = None,
+    ) -> Flag:
+        """Create an audit or curation flag on a graph element or missing knowledge."""
+        graph_backend = self._require_graph_backend()
+        uid = user_id or self._user_id
+        if not isinstance(note, str) or not note.strip():
+            raise ValueError("flag note must be a non-empty string")
+        clean_note = note.strip()
+        if source is None:
+            clean_source: str | None = None
+        elif not isinstance(source, str):
+            raise ValueError("flag source must be a string or None")
+        else:
+            clean_source = source.strip() or None
+
+        resolved_kind, resolved_target_id = self._resolve_flag_target(
+            graph_backend,
+            target=target,
+            target_kind=target_kind,
+            user_id=uid,
+        )
+        return graph_backend.add_flag(
+            user_id=uid,
+            target_kind=resolved_kind,
+            target_id=resolved_target_id,
+            note=clean_note,
+            source=clean_source,
+            created_at=self._now(),
+        )
+
+    def flags(
+        self,
+        *,
+        include_resolved: bool = False,
+        user_id: str | None = None,
+    ) -> list[Flag]:
+        """List open (or all) curation flags for ``user_id``."""
+        graph_backend = self._require_graph_backend()
+        uid = user_id or self._user_id
+        return graph_backend.list_flags(user_id=uid, include_resolved=include_resolved)
+
+    def resolve_flag(
+        self,
+        flag_id: int,
+        *,
+        resolution: str,
+        user_id: str | None = None,
+    ) -> bool:
+        """Resolve an open curation flag owned by ``user_id``."""
+        graph_backend = self._require_graph_backend()
+        if isinstance(flag_id, bool) or not isinstance(flag_id, int) or flag_id <= 0:
+            raise ValueError("flag_id must be a positive integer")
+        if not isinstance(resolution, str) or not resolution.strip():
+            raise ValueError("resolution must be a non-empty string")
+        uid = user_id or self._user_id
+        return graph_backend.resolve_flag(
+            flag_id,
+            user_id=uid,
+            resolution=resolution.strip(),
+            resolved_at=self._now(),
+        )
+
+    def graph_stats(self, *, user_id: str | None = None) -> GraphStats:
+        """Return summary counts of entities, edges, mentions, and open flags."""
+        graph_backend = self._require_graph_backend()
+        uid = user_id or self._user_id
+        return graph_backend.graph_stats(user_id=uid)
+
     # ---- diagnostic helpers (not part of the 7) ----------------
 
     def close(self) -> None:
@@ -1748,6 +2145,31 @@ def _make_dropped_memory(user_id: str, content: str, gate_meta: dict) -> Memory:
         health_state="tombstoned",
         quarantine_entered_at=None,
     )
+
+
+def _normalize_as_of(as_of: datetime | date | str | None) -> datetime | None:
+    """Normalize an ``as_of`` date, datetime, or ISO string to UTC.
+
+    Bare dates (``date`` instances or ``YYYY-MM-DD`` strings) normalize to
+    end-of-day UTC (``23:59:59+00:00``) so edges valid on that day are visible
+    while edges with ``until`` on that day (``00:00:00+00:00``) are closed.
+    """
+    if as_of is None:
+        return None
+    if isinstance(as_of, datetime):
+        return as_of.replace(tzinfo=UTC) if as_of.tzinfo is None else as_of.astimezone(UTC)
+    if isinstance(as_of, date):
+        return datetime(as_of.year, as_of.month, as_of.day, 23, 59, 59, tzinfo=UTC)
+    if isinstance(as_of, str):
+        text = as_of.strip()
+        if not text:
+            raise ValueError("as_of string is empty")
+        if len(text) == 10 and text[4] == "-" and text[7] == "-":
+            d = date.fromisoformat(text)
+            return datetime(d.year, d.month, d.day, 23, 59, 59, tzinfo=UTC)
+        parsed = datetime.fromisoformat(text)
+        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    raise ValueError(f"unsupported as_of value {as_of!r} ({type(as_of).__name__})")
 
 
 def _event_from_dict(d: dict) -> Event:

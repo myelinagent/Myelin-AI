@@ -4,14 +4,17 @@
     myelin-mcp --db-path ./memory.db   # one store per project
 
 Speaks the Model Context Protocol over stdio (one JSON-RPC message per
-line), using only the standard library. Five tools:
+line), using only the standard library. Tools:
 
-* ``remember``   store something worth keeping (tagged with the agent
+* ``remember``     store something worth keeping (tagged with the agent
   it came from, shown again by ``recall``)
-* ``recall``     the best-matching memories that fit a token budget
-* ``mark_used``  say which recalled memories the answer relied on
-* ``forget``     delete one memory
+* ``recall``       the best-matching memories that fit a token budget
+* ``mark_used``    say which recalled memories the answer relied on
+* ``forget``       delete one memory
 * ``memory_stats`` how much is stored
+* ``entity``       look up a knowledge-graph entity and its links
+* ``neighbors``    traverse 1- or 2-hop graph relationships
+* ``flag``         report stale, contradictory, or missing knowledge
 
 ``mark_used`` is what lets the store learn: memories that keep being
 recalled and not used rank lower next time.
@@ -36,7 +39,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from myelin import MemoryClient, __version__, format_context
-from myelin.types import SearchResult
+from myelin.types import AmbiguousEntityError, Edge, Entity, SearchResult
 
 DEFAULT_DB_PATH = "~/.myelin/memory.db"
 DEFAULT_USER_ID = "default"
@@ -48,6 +51,9 @@ INSTRUCTIONS = (
     "Long-term memory that persists between sessions. "
     "Call `recall` at the start of a task, and whenever earlier context, "
     "preferences or decisions might matter. "
+    "Call `entity` and `neighbors` to inspect known people, projects, "
+    "organizations, and their relationships over time. "
+    "Call `flag` to report stale, contradictory, or missing knowledge to the curator. "
     "Call `remember` when the user states a lasting preference, fact or "
     "decision, or when you learn something a future session would need; "
     "store one self-contained statement per call. "
@@ -91,6 +97,10 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "integer", "minimum": 100,
                     "description": "Most tokens of memory to return; default 2000.",
                 },
+                "about": {
+                    "type": "string",
+                    "description": "Optional entity id, name, or alias to restrict recall to memories mentioning that entity.",
+                },
             },
             "required": ["query"],
         },
@@ -121,8 +131,95 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "memory_stats",
-        "description": "How many memories are stored, where, and how search works.",
+        "description": "How many memories, graph entities, edges, and open flags are stored, where, and how search works.",
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "entity",
+        "description": (
+            "Look up a knowledge-graph entity by id, name, or alias. Returns "
+            "its type, summary, page path, links grouped by predicate, and "
+            "how many live memories mention it."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Entity id, name, or alias.",
+                },
+                "as_of": {
+                    "type": "string",
+                    "description": "Optional ISO-8601 date (YYYY-MM-DD) or UTC timestamp for historical lookup.",
+                },
+            },
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "neighbors",
+        "description": (
+            "Traverse 1- or 2-hop graph relationships around an entity. "
+            "Returns one line per link with source, predicate, target, since, "
+            "and evidencing episode id."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "entity": {
+                    "type": "string",
+                    "description": "Entity id, name, or alias.",
+                },
+                "predicate": {
+                    "type": "string",
+                    "description": "Optional predicate filter (e.g. reports_to, owns).",
+                },
+                "direction": {
+                    "type": "string",
+                    "enum": ["out", "in", "both"],
+                    "description": "Edge direction relative to entity; default 'both'.",
+                },
+                "depth": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2,
+                    "description": "Hop depth (1 or 2); default 1.",
+                },
+                "as_of": {
+                    "type": "string",
+                    "description": "Optional ISO-8601 date (YYYY-MM-DD) or UTC timestamp.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 500,
+                    "description": "Maximum links to return; default 100.",
+                },
+            },
+            "required": ["entity"],
+        },
+    },
+    {
+        "name": "flag",
+        "description": (
+            "Report stale, contradictory, or missing knowledge to the curator. "
+            "Pass a target entity, edge, or memory id when flagging an existing record, "
+            "or omit target to report missing knowledge."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "note": {
+                    "type": "string",
+                    "description": "What needs curation, correction, or addition.",
+                },
+                "target": {
+                    "type": "string",
+                    "description": "Optional entity id/name/alias, edge id, or memory id.",
+                },
+            },
+            "required": ["note"],
+        },
     },
 ]
 
@@ -185,8 +282,35 @@ class MemoryServer:
         query = str(args.get("query") or "").strip()
         if not query:
             raise ToolError("query is empty")
-        budget = max(100, int(args.get("token_budget", 2000)))
-        hits = self.client.recall(query, token_budget=budget, user_id=self.user_id)
+        budget_raw = args.get("token_budget")
+        if budget_raw is None:
+            budget = 2000
+        elif isinstance(budget_raw, bool) or not isinstance(budget_raw, int):
+            raise ToolError("token_budget must be an integer")
+        else:
+            budget = max(100, budget_raw)
+        raw_about = args.get("about")
+        if raw_about is None:
+            about = None
+        elif not isinstance(raw_about, str) or not raw_about.strip():
+            raise ToolError("about must be a non-empty string")
+        else:
+            about = raw_about.strip()
+        if about is not None:
+            try:
+                resolved = self.client.entity(about, user_id=self.user_id)
+            except NotImplementedError as exc:
+                raise ToolError(str(exc)) from exc
+            if resolved is None:
+                return f"No entity matching {about!r}."
+            if resolved.ambiguous:
+                return _format_disambiguation(about, resolved.matches)
+            assert resolved.entity is not None
+            hits = self.client.recall(
+                query, token_budget=budget, user_id=self.user_id, about=resolved.entity.id
+            )
+        else:
+            hits = self.client.recall(query, token_budget=budget, user_id=self.user_id)
         if not hits:
             return "No memories match."
         # Random, so an id from before a restart can never match a new recall.
@@ -235,7 +359,126 @@ class MemoryServer:
         total = self.client.count(user_id=self.user_id)
         search = "hybrid (words and meaning)" if self.client.hybrid_search else "lexical (words)"
         where = f" in {self.db_path}" if self.db_path else ""
-        return f"{total} memories{where}. Search: {search}."
+        try:
+            gstats = self.client.graph_stats(user_id=self.user_id)
+        except NotImplementedError:
+            return f"{total} memories{where}. Search: {search}."
+        return (
+            f"{total} memories{where}. "
+            f"Graph: {gstats.entities} entities, {gstats.edges} edges, "
+            f"{gstats.open_flags} open flags. "
+            f"Search: {search}."
+        )
+
+    def entity(self, args: dict[str, Any]) -> str:
+        name = str(args.get("name") or "").strip()
+        if not name:
+            raise ToolError("name is empty")
+        raw_as_of = args.get("as_of")
+        as_of = str(raw_as_of).strip() if raw_as_of is not None and str(raw_as_of).strip() else None
+        try:
+            result = self.client.entity(name, user_id=self.user_id, as_of=as_of)
+        except NotImplementedError as exc:
+            raise ToolError(str(exc)) from exc
+        if result is None:
+            return f"No entity matching {name!r}."
+        if result.ambiguous:
+            return _format_disambiguation(name, result.matches)
+        assert result.entity is not None
+        ent = result.entity
+        lines = [f"[{ent.type}] {ent.name} ({ent.id})"]
+        if ent.summary:
+            lines.append(f"Summary: {ent.summary}")
+        if ent.page_path:
+            lines.append(f"Page: {ent.page_path}")
+        if result.links:
+            lines.append("Links:")
+            for pred, edges in result.links.items():
+                lines.append(f"  {pred}:")
+                for edge in edges:
+                    lines.append(f"    - {_format_edge_line(edge)}")
+        else:
+            lines.append("Links: none")
+        noun = "memory" if result.mention_count == 1 else "memories"
+        lines.append(f"Mentions: {result.mention_count} live {noun}")
+        return "\n".join(lines)
+
+    def neighbors(self, args: dict[str, Any]) -> str:
+        entity_query = str(args.get("entity") or "").strip()
+        if not entity_query:
+            raise ToolError("entity is empty")
+        raw_pred = args.get("predicate")
+        predicate = str(raw_pred).strip() if raw_pred is not None and str(raw_pred).strip() else None
+        direction = str(args.get("direction") or "both").strip()
+        depth_raw = args.get("depth")
+        if depth_raw is None:
+            depth = 1
+        elif isinstance(depth_raw, bool) or not isinstance(depth_raw, int):
+            raise ToolError("depth must be an integer (1 or 2)")
+        else:
+            depth = depth_raw
+        limit_raw = args.get("limit")
+        if limit_raw is None:
+            limit = 100
+        elif isinstance(limit_raw, bool) or not isinstance(limit_raw, int):
+            raise ToolError("limit must be an integer between 1 and 500")
+        else:
+            limit = limit_raw
+        if not 1 <= limit <= 500:
+            raise ToolError("limit must be between 1 and 500")
+        raw_as_of = args.get("as_of")
+        as_of = str(raw_as_of).strip() if raw_as_of is not None and str(raw_as_of).strip() else None
+
+        try:
+            result = self.client.neighbors(
+                entity_query,
+                predicate=predicate,
+                direction=direction,
+                depth=depth,
+                as_of=as_of,
+                limit=limit,
+                user_id=self.user_id,
+            )
+        except NotImplementedError as exc:
+            raise ToolError(str(exc)) from exc
+        if result.ambiguous:
+            return _format_disambiguation(entity_query, result.matches)
+        if not result.found:
+            return f"No entity matching {entity_query!r}."
+        assert result.entity is not None
+        if not result.hops:
+            return f"No links found for {result.entity.name} ({result.entity.id})."
+        lines = [
+            _format_edge_line(edge, hop=hop if depth > 1 else None)
+            for hop, edge in result.hops
+        ]
+        return "\n".join(lines)
+
+    def flag(self, args: dict[str, Any]) -> str:
+        raw_note = args.get("note")
+        if not isinstance(raw_note, str) or not raw_note.strip():
+            raise ToolError("note is empty")
+        raw_target = args.get("target")
+        if raw_target is None:
+            target = None
+        elif not isinstance(raw_target, str) or not raw_target.strip():
+            raise ToolError("target must be a non-empty string")
+        else:
+            target = raw_target.strip()
+        try:
+            created = self.client.flag(
+                raw_note.strip(),
+                target=target,
+                source=self.source,
+                user_id=self.user_id,
+            )
+        except AmbiguousEntityError as exc:
+            raise ToolError(_format_disambiguation(target or "", exc.matches)) from exc
+        except (NotImplementedError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
+        if created.target_id is not None:
+            return f"Flagged {created.target_kind} {created.target_id} (flag id {created.id})."
+        return f"Flagged missing knowledge (flag id {created.id})."
 
     # ---- protocol --------------------------------------------------------
 
@@ -281,6 +524,30 @@ class MemoryServer:
             return _text(str(exc), error=True)
         except (TypeError, ValueError) as exc:
             return _text(f"bad arguments: {exc}", error=True)
+
+
+def _format_disambiguation(query: str, matches: tuple[Entity, ...]) -> str:
+    lines = [f"Multiple entities match {query!r}. Choose one by id:"]
+    for ent in matches:
+        lines.append(f"- {ent.id} ({ent.type}): {ent.name}")
+    return "\n".join(lines)
+
+
+def _format_date(dt: Any) -> str:
+    if dt.hour == 0 and dt.minute == 0 and dt.second == 0 and dt.microsecond == 0:
+        return dt.date().isoformat()
+    return dt.isoformat()
+
+
+def _format_edge_line(edge: Edge, *, hop: int | None = None) -> str:
+    details = [f"since {_format_date(edge.t_valid)}"]
+    if edge.t_invalid is not None:
+        details.append(f"until {_format_date(edge.t_invalid)}")
+    if edge.event_id:
+        details.append(f"evidence {edge.event_id}")
+    if hop is not None:
+        details.append(f"hop {hop}")
+    return f"{edge.src_id} -[{edge.predicate}]-> {edge.dst_id} ({', '.join(details)})"
 
 
 def _text(text: str, *, error: bool = False) -> dict[str, Any]:
@@ -401,6 +668,10 @@ def main(argv: list[str] | None = None) -> int:
         "--read-only", action="store_true",
         help="with --add-bot: the bot may recall but not store, mark or forget",
     )
+    bots.add_argument(
+        "--can-flag", action="store_true",
+        help="with --add-bot --read-only: also grant memory:flag so the bot may report gaps without remember, mark_used or forget",
+    )
     args = parser.parse_args(argv)
 
     if args.add_bot:
@@ -408,14 +679,25 @@ def main(argv: list[str] | None = None) -> int:
 
         if not args.bots_file:
             parser.error("--add-bot needs --bots-file")
+        if args.can_flag and not args.read_only:
+            parser.error("--can-flag requires --read-only")
         try:
             issued = mcp_oauth.add_bot(
-                args.bots_file, args.add_bot, args.user_id, read_only=args.read_only
+                args.bots_file,
+                args.add_bot,
+                args.user_id,
+                read_only=args.read_only,
+                can_flag=args.can_flag,
             )
         except mcp_oauth.BotsFileError as exc:
             print(f"myelin-mcp: {exc}", file=sys.stderr)
             return 2
-        may = "read only" if args.read_only else "read and write"
+        if args.read_only and args.can_flag:
+            may = "read only, can flag"
+        elif args.read_only:
+            may = "read only"
+        else:
+            may = "read, write and flag"
         print(
             f"Bot {args.add_bot} added for user {args.user_id} ({may}).\n"
             f"  client id:     {args.add_bot}\n"
