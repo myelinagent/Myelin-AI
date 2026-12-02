@@ -8,6 +8,7 @@ they can corrupt future answers. Zero hard dependencies in the core
 
 ```bash
 pip install myelin-ai             # core
+pip install "myelin-ai[graph]"    # + YAML OKF page sync (pyyaml)
 pip install "myelin-ai[openai]"   # + OpenAI provider for OrchestratedAgent
 pip install "myelin-ai[google]"   # + Gemini provider for OrchestratedAgent
 ```
@@ -49,9 +50,11 @@ changed, the tool's own `mcp --help` is the authority.
 | The registration | an entry telling your agent how to start `myelin-mcp` | the agent's own config file |
 | The instructions | a few lines telling the agent when to recall and remember | the agent's instruction file (`CLAUDE.md`, `AGENTS.md`, ...) |
 
-The assistant gets five tools: `remember`, `recall`, `mark_used` (which
-recalled memories its answer relied on, so useful ones rank higher next
-time), `forget` and `memory_stats`.
+The assistant gets eight tools: `remember`, `recall` (with optional
+`about` entity filter), `mark_used` (which recalled memories its answer
+relied on, so useful ones rank higher next time), `forget`,
+`memory_stats`, plus knowledge-graph tools `entity`, `neighbors`, and
+`flag`.
 
 What to know before you start:
 
@@ -372,7 +375,8 @@ calls `/mcp` with that token. Compared with a fixed token:
   travels with every request expires by itself;
 - the bot's name is the source on everything it stores, and the caller
   cannot change it;
-- a bot can be **read-only**: it is offered `recall` and `memory_stats`
+- a bot can be **read-only**: it is offered `recall`, `memory_stats`,
+  `entity`, and `neighbors` (plus `flag` if created with `--can-flag`)
   and refused the rest;
 - removing a bot from the file, or giving it a new secret, cuts it off
   immediately, without a restart.
@@ -416,11 +420,12 @@ result as `Authorization: Bearer <access_token>`:
 curl -s https://memory.example.com/oauth/token -u "codex:$MYELIN_BOT_SECRET" -d grant_type=client_credentials
 ```
 
-The two scopes are `memory:read` (`recall`, `memory_stats`) and
-`memory:write` (`remember`, `mark_used`, `forget`). Tokens last
-`--token-seconds` (default 3600) and are held in memory, so a restart
-ends them and bots fetch new ones. Fixed tokens keep working beside
-bots, so you can move agents over one at a time.
+The three scopes are `memory:read` (`recall`, `memory_stats`, `entity`,
+`neighbors`), `memory:flag` (`flag`; granted by default, or to
+`--read-only` bots with `--can-flag`), and `memory:write` (`remember`,
+`mark_used`, `forget`). Tokens last `--token-seconds` (default 3600) and
+are held in memory, so a restart ends them and bots fetch new ones. Fixed
+tokens keep working beside bots, so you can move agents over one at a time.
 
 Limits to know about. This is the grant for programs that hold a
 secret; there is no authorization-code flow, so products that expect to
@@ -738,6 +743,23 @@ Then delete the "Memory" block from the instruction file, and delete
 the memory file (`~/.myelin/memory.db` or the project's `.myelin/`) if
 you want the memories gone. Removing the registration alone leaves the
 memories on disk.
+
+## What's new in 1.7.0
+
+Release `1.7.0` adds an optional bi-temporal knowledge-graph layer on top
+of the same SQLite store (`tests/test_schema_migration.py` verifies `1.6.0`
+databases upgrade cleanly with zero core dependency changes):
+
+| Area | What `1.7.0` adds |
+|---|---|
+| **OKF page sync (`[graph]`)** | `client.sync_pages(repo_path, ontology_path=...)` indexes Markdown entities/relations with YAML front matter into SQLite in a single transaction, honors `as_of=` on entities and edges, and backfills historical `entity.t_valid` from incident edges |
+| **Graph & mention queries** | `client.entity()`, `client.neighbors(depth=1\|2)`, `client.graph_stats()`, zero-LLM `client.link_mentions()`, and entity-scoped `client.recall(..., about=...)` |
+| **MCP server & OAuth** | Adds `entity`, `neighbors`, and `flag` tools (8 total), `about=` filter on `recall`, graph counts in `memory_stats`, and `memory:flag` (`--read-only --can-flag`) |
+| **Knowledge-gap flags** | `client.flag()`, `client.flags()`, and `client.resolve_flag()` record and clear missing/stale graph or memory gaps |
+
+All 9 release gates pass against `baseline-1.6.0` with unchanged LongMemEval-S
+(`0.9085` `all@context`), LoCoMo, and 200k-memory recall latency (details:
+[`bench/results/graph_v1_7_gates.md`](bench/results/graph_v1_7_gates.md)).
 
 ## What's new in 1.5.0
 
@@ -1368,6 +1390,17 @@ client.commit(turn_ids, *, session_id) -> list[Memory]
 client.attend(memory_id, *, session_id) -> None
 client.session(session_id) -> SessionHandle
 client.search_telemetry() -> SearchTelemetry
+
+# Knowledge graph & flags (1.7)
+client.sync_pages(repo_path, *, user_id=None, ontology_path=None, strict=False) -> SyncReport  # requires [graph]
+client.entity(name, *, user_id=None, as_of=None) -> EntityResult | None
+client.neighbors(entity, *, predicate=None, direction="both", depth=1, as_of=None, limit=100, user_id=None) -> NeighborsResult
+client.graph_stats(*, user_id=None) -> GraphStats
+client.link_mentions(*, user_id=None, since=None, entity_ids=None, rescan=False) -> MentionLinkReport
+client.recall(query, ..., about=...) -> list[SearchResult]
+client.flag(note, *, target=None, target_kind=None, source=None, user_id=None) -> Flag
+client.flags(*, include_resolved=False, user_id=None) -> list[Flag]
+client.resolve_flag(flag_id, *, resolution, user_id=None) -> bool
 
 # Constructor (1.4 additions noted)
 MemoryClient(

@@ -6,6 +6,48 @@ project uses semantic versioning.
 
 ## [Unreleased]
 
+## [1.7.0] — 2026-12-02
+
+### Added
+
+- **Bi-temporal SQLite knowledge-graph substrate (`GraphBackend`):**
+  idempotent schema migration adds `entities`, `edges`, `mentions`, and
+  `flags` tables alongside existing memory tables with zero new core
+  dependencies. Existing 1.6.0 databases open unchanged and repeated
+  migrations are no-ops (`tests/test_schema_migration.py`).
+- **OKF Markdown page sync (`myelin-ai[graph]`, `pyyaml>=6.0`):**
+  batched `MemoryClient.sync_pages(repo_path, *, user_id=None, ontology_path=None, strict=False)`
+  parses YAML front matter using `CSafeLoader`, validates against an optional
+  `ontology.yaml` schema, synchronizes nodes and bi-temporal edges in a single
+  transaction, supports cardinality-`one` supersession and retired entities,
+  and computes `entity.t_valid` fallback from `min(earliest_incident_edge, generated)`
+  so backfilled historical entities resolve for `as_of=` queries.
+- **Graph read, mention linking, and scoped recall on `MemoryClient`:**
+  - `entity(name, *, user_id=None, as_of=None)`
+  - `neighbors(entity, *, predicate=None, direction="both", depth=1, as_of=None, limit=100, user_id=None)`
+  - `graph_stats(*, user_id=None)`
+  - Zero-LLM `link_mentions(*, user_id=None, since=None, entity_ids=None, rescan=False)`
+  - Entity-scoped `recall(..., about=...)` narrowing FTS5 + vector search
+    candidates via `mentions`
+- **Knowledge-gap flagging (`flag`, `flags`, `resolve_flag`):**
+  bots and pipelines can record missing or stale facts via `client.flag(...)`,
+  inspect open flags with `client.flags()`, and close them with
+  `client.resolve_flag()`.
+- **MCP graph tools & OAuth scope (`myelin-mcp`):**
+  adds `entity`, `neighbors`, and `flag` MCP tools (8 total), `about=` entity
+  filtering on `recall`, graph counts in `memory_stats`, and the `memory:flag`
+  OAuth scope with `myelin-mcp --add-bot NAME --read-only --can-flag`.
+
+### Benchmarks
+
+- Extended `bench/scale.py` with `--graph` mode (`tests/test_bench_scale.py`)
+  and recorded all 9 `v1.7.0` release gates against `baseline-1.6.0` in
+  [`bench/results/graph_v1_7_gates.md`](bench/results/graph_v1_7_gates.md):
+  - **LongMemEval-S (500 Qs, lexical):** `0.9085` `all@context` (identical to `1.6.0`).
+  - **LoCoMo (1,540 Qs):** `0.7688` vs `0.7681` lexical `evidence_all`; `0.8027` vs `0.8021` hybrid.
+  - **200k scale (`recall()` without `about`):** `24 ms` p50 lexical (`23 ms` baseline), `41 ms` p50 hybrid (`42 ms` baseline).
+  - **Graph latency (`2.5k` entities / `50k` memories hybrid):** `neighbors(depth=2)` `8.63 ms` p50 (`11.73 ms` p95), `recall(about=...)` `7.28 ms` p50 (`22.26 ms` p95).
+
 ## [1.6.0] — 2026-11-17
 
 ### Added
