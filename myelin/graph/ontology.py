@@ -23,6 +23,13 @@ def _import_yaml() -> Any:
     return yaml
 
 
+def _safe_load_yaml(text: str) -> Any:
+    """Parse YAML using C-accelerated ``CSafeLoader`` when available."""
+    yaml = _import_yaml()
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    return yaml.load(text, Loader=loader)
+
+
 @dataclass(frozen=True)
 class EntityTypeSpec:
     """Definition of one entity type in ``ontology.yaml``."""
@@ -79,12 +86,11 @@ def _str_tuple(raw: Any, field_name: str) -> tuple[str, ...]:
 
 def load_ontology(path: str | Path) -> Ontology:
     """Load and validate an ``ontology.yaml`` file."""
-    yaml = _import_yaml()
     ont_path = Path(path)
     if not ont_path.is_file():
         raise FileNotFoundError(f"ontology file not found: {ont_path}")
 
-    raw = yaml.safe_load(ont_path.read_text(encoding="utf-8"))
+    raw = _safe_load_yaml(ont_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"ontology file must contain a YAML mapping: {ont_path}")
 

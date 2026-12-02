@@ -572,22 +572,34 @@ def sync_pages(
         raise SyncError(f"strict sync_pages failed with {len(report.warnings)} warning(s): {summary_lines}")
 
     # 7. Write entities and edges to backend
-    prune_fn = getattr(backend, "prune_entity_edges", None)
-    for entity in pending_entities:
-        backend.upsert_entity(entity, aliases=entity.aliases)
-        report.entities_synced += 1
-        if entity.t_invalid is not None:
-            report.entities_retired += 1
+    batch_fn = getattr(backend, "sync_graph_batch", None)
+    if callable(batch_fn):
+        entities_synced, edges_synced, edges_pruned = batch_fn(
+            pending_entities, pending_edges_by_src, user_id=user_id
+        )
+        report.entities_synced = int(entities_synced)
+        report.entities_retired = sum(
+            1 for entity in pending_entities if entity.t_invalid is not None
+        )
+        report.edges_synced = int(edges_synced)
+        report.edges_pruned = int(edges_pruned)
+    else:
+        prune_fn = getattr(backend, "prune_entity_edges", None)
+        for entity in pending_entities:
+            backend.upsert_entity(entity, aliases=entity.aliases)
+            report.entities_synced += 1
+            if entity.t_invalid is not None:
+                report.entities_retired += 1
 
-        edges = pending_edges_by_src.get(entity.id, [])
-        keep_ids: list[str] = []
-        for edge in edges:
-            backend.upsert_edge(edge)
-            keep_ids.append(edge.id)
-            report.edges_synced += 1
-        if callable(prune_fn):
-            report.edges_pruned += int(
-                prune_fn(entity.id, keep_ids, user_id=user_id)
-            )
+            edges = pending_edges_by_src.get(entity.id, [])
+            keep_ids: list[str] = []
+            for edge in edges:
+                backend.upsert_edge(edge)
+                keep_ids.append(edge.id)
+                report.edges_synced += 1
+            if callable(prune_fn):
+                report.edges_pruned += int(
+                    prune_fn(entity.id, keep_ids, user_id=user_id)
+                )
 
     return report

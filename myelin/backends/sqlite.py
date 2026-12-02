@@ -402,6 +402,113 @@ def _temporal_sql(
     return f"{prefix}t_invalid IS NULL", []
 
 
+_UPSERT_ENTITY_SQL = """INSERT INTO entities
+   (id, user_id, type, name, summary, page_path, page_commit,
+    attrs_json, t_valid, t_invalid)
+   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+   ON CONFLICT(user_id, id) DO UPDATE SET
+       type = excluded.type,
+       name = excluded.name,
+       summary = excluded.summary,
+       page_path = excluded.page_path,
+       page_commit = excluded.page_commit,
+       attrs_json = excluded.attrs_json,
+       t_valid = excluded.t_valid,
+       t_invalid = excluded.t_invalid"""
+
+_UPSERT_EDGE_SQL = """INSERT INTO edges
+   (id, user_id, src_id, predicate, dst_id, origin, attrs_json,
+    confidence, event_id, page_commit, t_valid, t_invalid, recorded_at)
+   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+   ON CONFLICT(user_id, id) DO UPDATE SET
+       src_id = excluded.src_id,
+       predicate = excluded.predicate,
+       dst_id = excluded.dst_id,
+       origin = excluded.origin,
+       attrs_json = excluded.attrs_json,
+       confidence = excluded.confidence,
+       event_id = excluded.event_id,
+       page_commit = excluded.page_commit,
+       t_valid = excluded.t_valid,
+       t_invalid = excluded.t_invalid,
+       recorded_at = edges.recorded_at"""
+
+
+def _prepare_entity_write(
+    entity: Entity, *, aliases: Sequence[str] | None = None
+) -> tuple[tuple[Any, ...], datetime, datetime | None, dict[str, Any], tuple[str, ...]]:
+    _require_non_empty(entity.id, "entity.id")
+    _require_non_empty(entity.user_id, "entity.user_id")
+    _require_non_empty(entity.type, "entity.type")
+    _require_non_empty(entity.name, "entity.name")
+
+    t_valid = _require_datetime(entity.t_valid, "entity.t_valid")
+    t_invalid = (
+        _require_datetime(entity.t_invalid, "entity.t_invalid")
+        if entity.t_invalid is not None
+        else None
+    )
+    raw_aliases = entity.aliases if aliases is None else aliases
+    norm_aliases = tuple(
+        sorted(
+            {
+                norm
+                for candidate in (entity.name, *raw_aliases)
+                if (norm := normalize_alias(candidate))
+            }
+        )
+    )
+    attrs_copy = dict(entity.attrs)
+    row = (
+        entity.id,
+        entity.user_id,
+        entity.type,
+        entity.name,
+        entity.summary,
+        entity.page_path,
+        entity.page_commit,
+        json.dumps(attrs_copy),
+        t_valid.isoformat(),
+        t_invalid.isoformat() if t_invalid is not None else None,
+    )
+    return row, t_valid, t_invalid, attrs_copy, norm_aliases
+
+
+def _prepare_edge_write(edge: Edge) -> tuple[Any, ...]:
+    _require_non_empty(edge.id, "edge.id")
+    _require_non_empty(edge.user_id, "edge.user_id")
+    _require_non_empty(edge.src_id, "edge.src_id")
+    _require_non_empty(edge.predicate, "edge.predicate")
+    _require_non_empty(edge.dst_id, "edge.dst_id")
+    if edge.origin not in _VALID_EDGE_ORIGINS:
+        raise ValueError(
+            f"invalid edge origin {edge.origin!r}; expected one of {sorted(_VALID_EDGE_ORIGINS)}"
+        )
+
+    t_valid = _require_datetime(edge.t_valid, "edge.t_valid")
+    recorded_at = _require_datetime(edge.recorded_at, "edge.recorded_at")
+    t_invalid = (
+        _require_datetime(edge.t_invalid, "edge.t_invalid")
+        if edge.t_invalid is not None
+        else None
+    )
+    return (
+        edge.id,
+        edge.user_id,
+        edge.src_id,
+        edge.predicate,
+        edge.dst_id,
+        edge.origin,
+        json.dumps(dict(edge.attrs)),
+        float(edge.confidence),
+        edge.event_id,
+        edge.page_commit,
+        t_valid.isoformat(),
+        t_invalid.isoformat() if t_invalid is not None else None,
+        recorded_at.isoformat(),
+    )
+
+
 class SqliteBackend:
     """SQLite-backed substrate. See module docstring for layout.
 
@@ -1591,58 +1698,13 @@ class SqliteBackend:
     def upsert_entity(
         self, entity: Entity, *, aliases: Sequence[str] | None = None
     ) -> Entity:
-        _require_non_empty(entity.id, "entity.id")
-        _require_non_empty(entity.user_id, "entity.user_id")
-        _require_non_empty(entity.type, "entity.type")
-        _require_non_empty(entity.name, "entity.name")
-
-        t_valid = _require_datetime(entity.t_valid, "entity.t_valid")
-        t_invalid = (
-            _require_datetime(entity.t_invalid, "entity.t_invalid")
-            if entity.t_invalid is not None
-            else None
+        row, t_valid, t_invalid, attrs_copy, norm_aliases = _prepare_entity_write(
+            entity, aliases=aliases
         )
-        raw_aliases = entity.aliases if aliases is None else aliases
-        norm_aliases = tuple(
-            sorted(
-                {
-                    norm
-                    for candidate in (entity.name, *raw_aliases)
-                    if (norm := normalize_alias(candidate))
-                }
-            )
-        )
-        attrs_copy = dict(entity.attrs)
 
         with self._lock:
             cur = self._conn.cursor()
-            cur.execute(
-                """INSERT INTO entities
-                   (id, user_id, type, name, summary, page_path, page_commit,
-                    attrs_json, t_valid, t_invalid)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(user_id, id) DO UPDATE SET
-                       type = excluded.type,
-                       name = excluded.name,
-                       summary = excluded.summary,
-                       page_path = excluded.page_path,
-                       page_commit = excluded.page_commit,
-                       attrs_json = excluded.attrs_json,
-                       t_valid = excluded.t_valid,
-                       t_invalid = excluded.t_invalid""",
-                (
-                    entity.id,
-                    entity.user_id,
-                    entity.type,
-                    entity.name,
-                    entity.summary,
-                    entity.page_path,
-                    entity.page_commit,
-                    json.dumps(attrs_copy),
-                    t_valid.isoformat(),
-                    t_invalid.isoformat() if t_invalid is not None else None,
-                ),
-            )
+            cur.execute(_UPSERT_ENTITY_SQL, row)
             cur.execute(
                 "DELETE FROM entity_aliases WHERE user_id = ? AND entity_id = ?",
                 (entity.user_id, entity.id),
@@ -1802,60 +1864,11 @@ class SqliteBackend:
         return dict(result)
 
     def upsert_edge(self, edge: Edge) -> Edge:
-        _require_non_empty(edge.id, "edge.id")
-        _require_non_empty(edge.user_id, "edge.user_id")
-        _require_non_empty(edge.src_id, "edge.src_id")
-        _require_non_empty(edge.predicate, "edge.predicate")
-        _require_non_empty(edge.dst_id, "edge.dst_id")
-        if edge.origin not in _VALID_EDGE_ORIGINS:
-            raise ValueError(
-                f"invalid edge origin {edge.origin!r}; expected one of {sorted(_VALID_EDGE_ORIGINS)}"
-            )
-
-        t_valid = _require_datetime(edge.t_valid, "edge.t_valid")
-        recorded_at = _require_datetime(edge.recorded_at, "edge.recorded_at")
-        t_invalid = (
-            _require_datetime(edge.t_invalid, "edge.t_invalid")
-            if edge.t_invalid is not None
-            else None
-        )
-        attrs_json = json.dumps(dict(edge.attrs))
+        row_params = _prepare_edge_write(edge)
 
         with self._lock:
             cur = self._conn.cursor()
-            cur.execute(
-                """INSERT INTO edges
-                   (id, user_id, src_id, predicate, dst_id, origin, attrs_json,
-                    confidence, event_id, page_commit, t_valid, t_invalid, recorded_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(user_id, id) DO UPDATE SET
-                       src_id = excluded.src_id,
-                       predicate = excluded.predicate,
-                       dst_id = excluded.dst_id,
-                       origin = excluded.origin,
-                       attrs_json = excluded.attrs_json,
-                       confidence = excluded.confidence,
-                       event_id = excluded.event_id,
-                       page_commit = excluded.page_commit,
-                       t_valid = excluded.t_valid,
-                       t_invalid = excluded.t_invalid,
-                       recorded_at = edges.recorded_at""",
-                (
-                    edge.id,
-                    edge.user_id,
-                    edge.src_id,
-                    edge.predicate,
-                    edge.dst_id,
-                    edge.origin,
-                    attrs_json,
-                    float(edge.confidence),
-                    edge.event_id,
-                    edge.page_commit,
-                    t_valid.isoformat(),
-                    t_invalid.isoformat() if t_invalid is not None else None,
-                    recorded_at.isoformat(),
-                ),
-            )
+            cur.execute(_UPSERT_EDGE_SQL, row_params)
             self._conn.commit()
             row = cur.execute(
                 "SELECT * FROM edges WHERE user_id = ? AND id = ?",
@@ -1929,6 +1942,80 @@ class SqliteBackend:
                 deleted += cur.rowcount
             self._conn.commit()
             return deleted
+
+    def sync_graph_batch(
+        self,
+        entities: Sequence[Entity],
+        edges_by_src: Mapping[str, Sequence[Edge]],
+        *,
+        user_id: str,
+    ) -> tuple[int, int, int]:
+        """Atomically upsert all synced entities, aliases, and edges in one transaction."""
+        _require_non_empty(user_id, "user_id")
+        if not entities:
+            return 0, 0, 0
+
+        entity_rows: list[tuple[Any, ...]] = []
+        alias_delete_keys: list[tuple[str, str]] = []
+        alias_insert_rows: list[tuple[str, str, str]] = []
+        edge_rows: list[tuple[Any, ...]] = []
+        keep_ids_by_src: dict[str, set[str]] = {}
+
+        for entity in entities:
+            row, _, _, _, norm_aliases = _prepare_entity_write(
+                entity, aliases=entity.aliases
+            )
+            entity_rows.append(row)
+            alias_delete_keys.append((entity.user_id, entity.id))
+            for alias_norm in norm_aliases:
+                alias_insert_rows.append((entity.user_id, alias_norm, entity.id))
+
+            edges = edges_by_src.get(entity.id, ())
+            keep_set: set[str] = set()
+            for edge in edges:
+                edge_rows.append(_prepare_edge_write(edge))
+                keep_set.add(edge.id)
+            keep_ids_by_src[entity.id] = keep_set
+
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                existing_rows = cur.execute(
+                    "SELECT src_id, id FROM edges WHERE user_id = ?",
+                    (user_id,),
+                ).fetchall()
+                to_delete_edges: list[tuple[str, str, str]] = [
+                    (user_id, src_id, edge_id)
+                    for src_id, edge_id in existing_rows
+                    if src_id in keep_ids_by_src and edge_id not in keep_ids_by_src[src_id]
+                ]
+
+                cur.executemany(_UPSERT_ENTITY_SQL, entity_rows)
+                cur.executemany(
+                    "DELETE FROM entity_aliases WHERE user_id = ? AND entity_id = ?",
+                    alias_delete_keys,
+                )
+                if alias_insert_rows:
+                    cur.executemany(
+                        "INSERT INTO entity_aliases (user_id, alias_norm, entity_id) "
+                        "VALUES (?, ?, ?)",
+                        alias_insert_rows,
+                    )
+                if edge_rows:
+                    cur.executemany(_UPSERT_EDGE_SQL, edge_rows)
+                edges_pruned = 0
+                if to_delete_edges:
+                    cur.executemany(
+                        "DELETE FROM edges WHERE user_id = ? AND src_id = ? AND id = ?",
+                        to_delete_edges,
+                    )
+                    edges_pruned = len(to_delete_edges)
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
+        return len(entity_rows), len(edge_rows), edges_pruned
 
     def list_edges(
         self,

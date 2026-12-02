@@ -960,3 +960,117 @@ generated: 2026-01-01
         assert "duplicate_one_predicate_t_valid" in codes
     finally:
         client.close()
+
+
+def test_batched_sync_equivalence_rollback_and_scale(tmp_path, monkeypatch):
+    import time
+
+    # 1. Batched sync matches unbatched state identically (entities, aliases, edges, recorded_at, pruning).
+    repo = tmp_path / "equiv"
+    _init_git_repo(repo)
+    _write(repo / "ontology.yaml", ONTOLOGY_V01)
+    _write(
+        repo / "person" / "boss.md",
+        "---\ntype: person\ntitle: Boss\nx-id: person/boss\nx-aliases: [The Boss]\ngenerated: 2026-01-01\n---\n# Boss\n",
+    )
+    _write(
+        repo / "person" / "worker.md",
+        """\
+---
+type: person
+title: Worker
+x-id: person/worker
+x-aliases: [W1]
+x-links:
+  - {rel: reports_to, to: person/boss, since: 2026-01-01, origin: stated}
+generated: 2026-01-01
+---
+
+# Worker
+""",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "Seed", date_iso="2026-01-02T00:00:00+00:00")
+
+    fixed_ts = datetime(2026, 1, 2, 0, 0, tzinfo=UTC)
+    client = MemoryClient(db_path=":memory:", user_id="u1", clock=lambda: fixed_ts)
+    unbatched = MemoryClient(db_path=":memory:", user_id="u1", clock=lambda: fixed_ts)
+    try:
+        monkeypatch.setattr(unbatched._backend, "sync_graph_batch", None)
+        r1 = client.sync_pages(repo, strict=True)
+        r1_un = unbatched.sync_pages(repo, strict=True)
+        assert r1.entities_synced == r1_un.entities_synced == 2
+        assert r1.edges_synced == r1_un.edges_synced == 1
+        backend = client._backend
+        assert isinstance(backend, SqliteBackend)
+        assert isinstance(unbatched._backend, SqliteBackend)
+        assert _snapshot_graph_tables(backend) == _snapshot_graph_tables(unbatched._backend)
+
+        # Modify worker aliases & remove edge in a second commit; verify batch pruning matches unbatched.
+        _write(
+            repo / "person" / "worker.md",
+            "---\ntype: person\ntitle: Worker\nx-id: person/worker\nx-aliases: [W2]\ngenerated: 2026-01-01\n---\n# Worker\n",
+        )
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "Drop edge", date_iso="2026-01-03T00:00:00+00:00")
+        r2 = client.sync_pages(repo, strict=True)
+        r2_un = unbatched.sync_pages(repo, strict=True)
+        assert r2.edges_pruned == r2_un.edges_pruned == 1
+        assert _snapshot_graph_tables(backend) == _snapshot_graph_tables(unbatched._backend)
+        assert backend.list_edges(user_id="u1", entity_id="person/worker", direction="out") == []
+
+        # Invalid batch item raises ValueError and rolls back cleanly without partial mutations.
+        snap_before_err = _snapshot_graph_tables(backend)
+        with pytest.raises(ValueError, match="entity.name"):
+            backend.sync_graph_batch(
+                [
+                    myelin.Entity(
+                        id="person/valid",
+                        user_id="u1",
+                        type="person",
+                        name="Valid",
+                        t_valid=datetime(2026, 1, 1, tzinfo=UTC),
+                    ),
+                    myelin.Entity(
+                        id="person/broken",
+                        user_id="u1",
+                        type="person",
+                        name="",
+                        t_valid=datetime(2026, 1, 1, tzinfo=UTC),
+                    ),
+                ],
+                {},
+                user_id="u1",
+            )
+        assert _snapshot_graph_tables(backend) == snap_before_err
+    finally:
+        client.close()
+        unbatched.close()
+
+    # 2. Scale test: 600 linked OKF pages sync comfortably under 2.0s.
+    big_repo = tmp_path / "scale600"
+    _init_git_repo(big_repo)
+    _write(big_repo / "ontology.yaml", ONTOLOGY_V01)
+    _write(
+        big_repo / "person" / "scott.md",
+        "---\ntype: person\ntitle: Scott\nx-id: person/scott\ngenerated: 2026-01-01\n---\n# Scott\n",
+    )
+    for i in range(599):
+        _write(
+            big_repo / "commitment" / f"com-{i:04d}.md",
+            f"---\ntype: commitment\ntitle: Commitment {i}\nx-id: commitment/com-{i:04d}\nx-links:\n  - {{rel: owed_by, to: person/scott, since: 2026-11-01, origin: stated}}\ngenerated: 2026-11-01\n---\n# Commitment {i}\n",
+        )
+    _git(big_repo, "add", ".")
+    _git(big_repo, "commit", "-m", "Seed 600 pages", date_iso="2026-11-02T00:00:00+00:00")
+
+    scale_db = tmp_path / "scale600.db"
+    scale_client = MemoryClient(db_path=str(scale_db), user_id="u1")
+    try:
+        t0 = time.monotonic()
+        scale_rep = scale_client.sync_pages(big_repo, strict=True)
+        elapsed = time.monotonic() - t0
+        assert scale_rep.entities_synced == 600
+        assert scale_rep.edges_synced == 599
+        assert elapsed < 2.0, f"600-page sync took {elapsed:.3f}s (>= 2.0s)"
+    finally:
+        scale_client.close()

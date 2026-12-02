@@ -8,7 +8,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from myelin.graph.ontology import _import_yaml
+from myelin.graph.ontology import _safe_load_yaml
 
 _BARE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _H1_RE = re.compile(r"^#\s+(.+?)\s*$")
@@ -183,9 +183,8 @@ def parse_page(path: Path, *, root: Path) -> ParsedPage | None:
     if fm_text is None:
         return None
 
-    yaml = _import_yaml()
     try:
-        data = yaml.safe_load(fm_text)
+        data = _safe_load_yaml(fm_text)
     except Exception as exc:  # noqa: BLE001
         raise ValueError(f"invalid YAML front matter: {exc}") from exc
 
